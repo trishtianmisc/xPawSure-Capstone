@@ -411,6 +411,32 @@ class ClinicAdminService:
         return {'email_sent': clinic.cln_email is not None}
 
     @staticmethod
+    def set_password(
+        admin_user: User,
+        password: str,
+        actor_user_id: str | None = None,
+        ip_address: str | None = None,
+    ) -> None:
+        with transaction.atomic():
+            admin_user.set_password(password)
+            admin_user.usr_must_change_password = False
+            admin_user.usr_token_version += 1
+            admin_user.save(update_fields=[
+                'usr_password_hash', 'usr_must_change_password',
+                'usr_token_version', 'usr_updated_at',
+            ])
+
+            _audit(
+                user_id=actor_user_id,
+                action=AuditAction.PASSWORD_RESET,
+                module='CLINIC',
+                table_name='USER',
+                record_id=str(admin_user.usr_id),
+                description=f'Password set for Clinic Admin: {admin_user.usr_email}',
+                ip_address=ip_address,
+            )
+
+    @staticmethod
     def deactivate(
         admin_user: User,
         actor_user_id: str | None = None,

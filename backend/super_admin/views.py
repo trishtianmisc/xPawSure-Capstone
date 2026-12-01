@@ -14,6 +14,7 @@ from staff.services import StaffService
 from super_admin.serializers import (
     ClinicAdminSerializer,
     CreateClinicAdminSerializer,
+    SetClinicAdminPasswordSerializer,
     SuperAdminOwnerDetailSerializer,
     UpdateOwnerContactSerializer,
 )
@@ -145,7 +146,7 @@ class ClinicAdminActionView(APIView):
 
     permission_classes = [IsSuperAdmin]
 
-    ACTIONS = ('resend-credentials', 'deactivate', 'activate')
+    ACTIONS = ('resend-credentials', 'set-password', 'deactivate', 'activate')
 
     def post(self, request, admin_user_id, action):
         if action not in self.ACTIONS:
@@ -177,6 +178,17 @@ class ClinicAdminActionView(APIView):
 
             result = ClinicAdminService.resend_credentials(admin_user, actor_id, ip_address)
             return Response(result)
+
+        if action == 'set-password':
+            serializer = SetClinicAdminPasswordSerializer(data=request.data)
+            serializer.is_valid(raise_exception=True)
+            ClinicAdminService.set_password(
+                admin_user,
+                serializer.validated_data['password'],
+                actor_id,
+                ip_address,
+            )
+            return Response({'detail': 'Clinic Admin password updated.'})
 
         if action == 'deactivate':
             ClinicAdminService.deactivate(admin_user, actor_id, ip_address)

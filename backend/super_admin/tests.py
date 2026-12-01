@@ -401,6 +401,32 @@ class ClinicAdminManagementTests(SuperAdminTestBase):
         self.assertTrue(self.clinic_admin.usr_must_change_password)
         mock_email.assert_called_once()
 
+    def test_set_password_updates_admin_password_and_revokes_sessions(self, mock_email):
+        old_version = self.clinic_admin.usr_token_version
+        new_password = 'VerySecureAdminPassword123!'
+        url = self._url('super-admin-admin-action', str(self.clinic_admin.usr_id), 'set-password')
+
+        response = self.client.post(
+            url, {'password': new_password}, format='json', **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.clinic_admin.refresh_from_db()
+        self.assertTrue(self.clinic_admin.check_password(new_password))
+        self.assertFalse(self.clinic_admin.usr_must_change_password)
+        self.assertEqual(self.clinic_admin.usr_token_version, old_version + 1)
+        mock_email.assert_not_called()
+
+    def test_set_password_rejects_password_that_fails_requirements(self, mock_email):
+        url = self._url('super-admin-admin-action', str(self.clinic_admin.usr_id), 'set-password')
+        response = self.client.post(
+            url, {'password': 'short'}, format='json', **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.clinic_admin.refresh_from_db()
+        self.assertTrue(self.clinic_admin.check_password(self.password))
+
     def test_resend_credentials_rejects_unknown_user(self, mock_email):
         url = self._url('super-admin-admin-action', '00000000-0000-0000-0000-000000000000', 'resend-credentials')
         response = self.client.post(url, {}, format='json', **self._auth_header(self.super_admin))
