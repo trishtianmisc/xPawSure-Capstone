@@ -64,10 +64,21 @@ describe('CheckInModal', () => {
 
     const rows = screen.getAllByRole('button', { name: 'Check in' })
     fireEvent.click(rows[0])
-    expect(mutate).toHaveBeenCalledWith({
-      aptId: 'apt-1',
-      status: 'CHECKED_IN',
-    })
+    expect(mutate).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, paid in full' }))
+    fireEvent.click(screen.getByLabelText('Cash'))
+    fireEvent.click(screen.getByRole('button', { name: 'Check in patient' }))
+
+    expect(mutate).toHaveBeenCalledWith(
+      {
+        aptId: 'apt-1',
+        status: 'CHECKED_IN',
+        balanceConfirmed: true,
+        balanceMethod: 'CASH',
+      },
+      expect.objectContaining({ onSuccess: expect.any(Function) }),
+    )
   })
 
   it('filters rows by owner or pet search', () => {

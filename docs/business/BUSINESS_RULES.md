@@ -153,9 +153,11 @@ Until the password is changed, the Clinic Admin must not access protected applic
 Receptionists can
 
 - Reschedule appointments and confirm follow-up requests
-- Cancel appointments; a cancellation automatically refunds a linked `PAID` fee
+- Cancel appointments; a cancellation automatically refunds every `PAID` fee
+  for the visit
 - Check patients in
-- Collect the consultation fee (GCash, card) and record cash payments
+- Confirm the remaining balance was paid, record how (cash, GCash, card), and
+  record the balance at check-in
 
 Receptionists may perform these actions only for their own clinic.
 
@@ -236,7 +238,7 @@ Owners may:
   due dates, and whether a record was owner-reported or veterinarian-entered;
   batch, dose, route, and notes remain private
 - View AI screening history
-- Pay the clinic's consultation fee and then book an appointment
+- Pay the clinic's 40% down payment and then book an appointment
 
 Owners cannot:
 
@@ -247,7 +249,8 @@ Owners cannot:
 - Access other owners' data
 - Register a clinic
 - Record cash payments (cash is settled at the clinic counter)
-- Book an appointment without paying when the clinic charges a consultation fee
+- Book an appointment without paying the 40% down payment when the clinic
+  charges a consultation fee
 
 ---
 
@@ -355,8 +358,14 @@ Payment comes before the appointment when the clinic charges a consultation fee.
 - The fee is set by the Clinic Admin in Clinic Settings
   (`CLINIC_SETTINGS.CLS_CONSULTATION_FEE`).
 - A fee of `0` means no payment is required and booking works unchanged.
-- When the fee is greater than `0`, an appointment cannot exist without a `PAID`
-  payment attached to it. This applies to owner bookings.
+- When the fee is greater than `0`, an owner appointment cannot be booked
+  without a `PAID` down payment covering at least 40% of the fee. Staff
+  counter bookings are paid in full.
+- Owners pay a 40% down payment online. The remaining 60% is due at the clinic
+  and is recorded by the receptionist when the patient checks in; check-in is
+  blocked until the receptionist confirms and records it.
+- The balance is recorded as a separate `PAID` `BALANCE` payment linked to the
+  visit through metadata, because `APT_ID` is one-to-one.
 - A payment covers exactly one appointment and belongs to exactly one clinic and
   one owner.
 - Amount, currency, and method are fixed when the checkout is created; clients
@@ -366,14 +375,15 @@ Payment comes before the appointment when the clinic charges a consultation fee.
 - Unpaid checkouts can be cancelled (`VOID`). A settled payment keeps its
   amount and original receipt; a full refund flips its status to `REFUNDED`
   instead of editing or deleting the record.
-- When an owner cancels an appointment after the clinic rescheduled it, a
-  linked `PAID` payment is automatically marked `REFUNDED` (full amount) and
-  stamped with `PAY_REFUNDED_AT`, `PAY_REFUND_REASON`, and a unique
+- When an owner cancels an appointment after the clinic rescheduled it, every
+  `PAID` payment for the visit (down payment plus any recorded balance) is
+  automatically marked `REFUNDED` (full amount) and stamped with
+  `PAY_REFUNDED_AT`, `PAY_REFUND_REASON`, and a unique
   `PAY_REFUND_REFERENCE` (`RFD-YYYYMMDD-XXXXXX`). The operation is idempotent
   and audited; no provider refund API is called.
 - When a receptionist cancels an appointment through
-  `PATCH /api/appointments/{id}/`, a linked `PAID` payment is automatically
-  marked `REFUNDED` in full regardless of reschedule, with reason
+  `PATCH /api/appointments/{id}/`, every `PAID` payment for the visit is
+  automatically marked `REFUNDED` in full regardless of reschedule, with reason
   `Receptionist cancelled the appointment.` The same ledger, audit, event, and
   notification rules apply.
 - Refunds are ledger-only. Revenue and `paid_total` count `PAID` rows, so the
@@ -423,8 +433,9 @@ the assigned veterinarian. This books the slot.
 
 - If the clinic's consultation fee is greater than `0`, the appointment moves
   to `CONFIRMATION` (displayed as `AWAITING PAYMENT`) and the owner receives a
-  payment prompt in the app. Only a successful payment moves it to `CONFIRMED`;
-  a generic status update cannot perform that transition.
+  payment prompt in the app. Only a successful 40% down payment moves it to
+  `CONFIRMED`; a generic status update cannot perform that transition. The
+  remaining balance is due at the clinic.
 - If the consultation fee is `0`, the appointment is confirmed immediately and
   no payment is created.
 

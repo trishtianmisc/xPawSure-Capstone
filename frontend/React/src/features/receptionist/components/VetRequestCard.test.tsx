@@ -58,6 +58,7 @@ function appointment(
     apt_updated_at: '2026-10-01T08:00:00+08:00',
     vet_request: OPEN_REQUEST,
     has_open_request: true,
+    payment: null,
     ...overrides,
   }
 }

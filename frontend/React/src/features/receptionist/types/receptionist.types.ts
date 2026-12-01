@@ -1,3 +1,5 @@
+import type { AppointmentPaymentSummary } from '../../payments/types/payment.types'
+
 export type AppointmentType = 'CONSULTATION' | 'FOLLOW_UP' | 'VACCINATION' | 'AI_REVIEW' | 'EMERGENCY'
 export type AppointmentStatus =
   | 'REVIEW'
@@ -97,6 +99,7 @@ export interface AppointmentDetail extends Omit<Appointment, 'screening'> {
   owner_email: string | null
   apt_cancellation_reason: string | null
   apt_updated_at: string
+  payment: AppointmentPaymentSummary | null
 }
 
 export interface AppointmentListResponse {

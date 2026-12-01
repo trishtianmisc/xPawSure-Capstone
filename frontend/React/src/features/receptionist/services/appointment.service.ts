@@ -1,4 +1,5 @@
 import http from '../../../services/http'
+import type { PaymentMethod } from '../../payments/types/payment.types'
 import type {
   AppointmentDetail,
   AppointmentListResponse,
@@ -31,10 +32,18 @@ export async function updateAppointmentStatus(
   aptId: string,
   status: string,
   cancellationReason?: string,
+  balanceConfirmed?: boolean,
+  balanceMethod?: PaymentMethod,
 ): Promise<AppointmentDetail> {
-  const payload: Record<string, string> = { apt_status: status }
+  const payload: Record<string, string | boolean> = { apt_status: status }
   if (cancellationReason) {
     payload.cancellation_reason = cancellationReason
+  }
+  if (balanceConfirmed !== undefined) {
+    payload.balance_confirmed = balanceConfirmed
+  }
+  if (balanceMethod) {
+    payload.balance_method = balanceMethod
   }
   const { data } = await http.patch(`/appointments/${aptId}/`, payload)
   return data

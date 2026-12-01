@@ -177,7 +177,12 @@ describe('AppointmentDetailPage pet avatar', () => {
     const appointment = makeAppointment(null)
     appointment.payment = {
       status: 'REFUNDED',
-      amount: 500,
+      amount: 200,
+      kind: 'DOWN_PAYMENT',
+      fee_total: 500,
+      down_payment: 200,
+      balance_due: 0,
+      balance_paid: false,
       currency: 'PHP',
       method: 'GCASH',
       reference_no: 'XPS-REFUND-1',

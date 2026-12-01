@@ -933,7 +933,12 @@ linked):
 
 {
   "status": "PENDING | PAID | FAILED | EXPIRED | REFUNDED | VOID",
-  "amount": 500.0,
+  "amount": 200.0,
+  "kind": "FULL | DOWN_PAYMENT | BALANCE",
+  "fee_total": 500.0,
+  "down_payment": 200.0,
+  "balance_due": 0.0,
+  "balance_paid": true,
   "currency": "PHP",
   "method": "GCASH | CARD | CASH",
   "reference_no": "XPS-20261026-A1B2C3",
@@ -943,6 +948,12 @@ linked):
   "refund_reason": "string | null",
   "refund_reference": "RFD-YYYYMMDD-XXXXXX | null"
 }
+
+`kind` is `FULL` for the staff/counter payment, `DOWN_PAYMENT` for the
+owner's 40% checkout, and `BALANCE` for the remaining 60% recorded at
+check-in. `fee_total`, `down_payment`, and `balance_due` describe the whole
+visit; `balance_paid` is true once a `PAID` balance row exists. `amount` is
+the amount of this particular row.
 
 The `payment` summary is included for receptionist, veterinarian, owner, and
 clinic-admin appointment details. Web/mobile receipts also read the same refund
@@ -1025,9 +1036,11 @@ Request:
   "method": "GCASH | CARD"
 }
 
-The amount always comes from the clinic's consultation fee. A pending attempt
-is reused, so tapping Pay twice does not create duplicate payments. A failed,
-expired, or void attempt stays as history and a new attempt is created.
+The amount is always 40% of the clinic's consultation fee
+(`kind = DOWN_PAYMENT`); the balance is collected at check-in. A pending
+attempt is reused, so tapping Pay twice does not create duplicate payments. A
+failed, expired, or void attempt stays as history and a new attempt is
+created.
 
 `appointment_id` remains `null` on the payment until it is `PAID`; the intended
 appointment is tracked in `pay_metadata.appointment_id`. On successful payment
@@ -1071,6 +1084,25 @@ change status directly: a veterinarian `PATCH` returns `403`. Veterinarians
 submit reschedule or cancellation requests through the endpoints in section
 5A instead.
 
+Request body:
+
+{
+  "status": "CONFIRMED | CHECKED_IN | COMPLETED | CANCELLED | NO_SHOW",
+  "cancellation_reason": "string (optional)",
+  "balance_confirmed": true,
+  "balance_method": "CASH | GCASH | CARD"
+}
+
+`balance_confirmed` and `balance_method` are required only when checking in
+an appointment whose `balance_due` is greater than `0` (an owner
+`DOWN_PAYMENT` or no payment yet). The receptionist confirms the patient paid
+the remaining balance at the counter and selects how. The backend records a
+`PAID` `BALANCE` payment in the same transaction as the status change. Missing
+confirmation returns `400 "Confirm the remaining balance was paid before
+checking in."`; a missing method returns `400 "Choose how the remaining
+balance was paid."`; an unsupported method returns `400 "This payment method
+is not available for the balance."`.
+
 Time-based rules (clinic timezone "now"):
 
 - Confirming a `PENDING` appointment whose scheduled time has passed returns `400`:
@@ -1089,9 +1121,10 @@ Time-based rules (clinic timezone "now"):
 - Invalid status transitions still return `400` as before.
 - `REVIEW` and `CONFIRMATION` may only transition to `CANCELLED` through this
   endpoint. Scheduling a `REVIEW` follow-up uses the dedicated confirm endpoint.
-- Cancelling an appointment with a linked `PAID` payment refunds it
-  automatically in full, regardless of reschedule. The response `payment`
-  summary becomes `REFUNDED`; the refund is stamped with
+- Cancelling an appointment refunds every `PAID` payment for the visit
+  automatically in full, regardless of reschedule. This includes the owner's
+  down/full payment and any balance recorded at check-in. The response
+  `payment` summary becomes `REFUNDED`; each refund is stamped with
   `refund_reason = "Receptionist cancelled the appointment."`, a unique
   `RFD-YYYYMMDD-XXXXXX` reference, a `REFUNDED` payment event,
   `PAYMENT_REFUNDED` audit row, and `PAYMENT_REFUNDED` owner notification. This
@@ -1210,8 +1243,9 @@ Request body (optional):
 
 The appointment becomes `CANCELLED`, the slot is freed, and an
 `APPOINTMENT_CANCELLED` notification is sent. If the appointment was rescheduled
-by the clinic (`APT_RESCHEDULED_AT` is set) and its linked payment is `PAID`,
-the payment is atomically refunded in full:
+by the clinic (`APT_RESCHEDULED_AT` is set), every `PAID` payment for the visit
+(the owner's down/full payment and any balance recorded at check-in) is
+atomically refunded in full:
 
 - `status` becomes `REFUNDED`
 - `refunded_at` is stamped
@@ -1222,9 +1256,9 @@ the payment is atomically refunded in full:
 
 Refund is ledger-only (no provider refund API). Repeating the cancellation
 cannot refund twice. Owner cancellations without a prior reschedule and
-appointments whose payment is not `PAID` do not refund. Receptionist
-cancellations use the automatic refund on `PATCH /api/appointments/{id}/` above
-and refund a linked `PAID` fee regardless of reschedule.
+appointments with no `PAID` payment do not refund. Receptionist cancellations
+use the automatic refund on `PATCH /api/appointments/{id}/` above and refund
+every `PAID` payment for the visit regardless of reschedule.
 
 Responses:
 
@@ -1418,7 +1452,11 @@ Payment object:
   "owner_name": "Olivia Owner",
   "appointment_id": null,
   "pet_name": "Rex",
-  "amount": 500.0,
+  "amount": 200.0,
+  "kind": "FULL | DOWN_PAYMENT | BALANCE",
+  "fee_total": 500.0,
+  "down_payment": 200.0,
+  "balance_due": 300.0,
   "currency": "PHP",
   "method": "GCASH | CARD | CASH",
   "status": "PENDING | PAID | FAILED | EXPIRED | REFUNDED | VOID",
@@ -1443,7 +1481,9 @@ Requires authentication. Receptionist or owner — clinic admins get `403`
 
 Creates the payment for a booking. The slot must still be `AVAILABLE`; owners
 pay only for their own pets and must pass the `screening_id` their booking will
-use. Amount always comes from the clinic's consultation fee.
+use. The amount always comes from the clinic's consultation fee: owners are
+charged 40% (`kind = DOWN_PAYMENT`) and staff at the counter pay the full fee
+(`kind = FULL`).
 
 Allowed methods: staff `GCASH | CARD | CASH`, owners `GCASH | CARD` only.
 `CASH` is stored as `PAID` immediately (recorded at the counter); the other

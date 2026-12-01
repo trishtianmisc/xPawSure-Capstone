@@ -5,6 +5,8 @@ export type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED' | 'REFUNDE
 /** CASH exists on the model but is staff-only; owners are offered GCash/Card. */
 export type PaymentMethod = 'GCASH' | 'CARD' | 'CASH'
 
+export type PaymentKind = 'FULL' | 'DOWN_PAYMENT' | 'BALANCE'
+
 /** Methods an owner is allowed to choose in the app. */
 export type OwnerPaymentMethod = Extract<PaymentMethod, 'GCASH' | 'CARD'>
 
@@ -17,6 +19,10 @@ export interface Payment {
   appointment_id: string | null
   pet_name: string | null
   amount: number
+  kind: PaymentKind
+  fee_total: number
+  down_payment: number
+  balance_due: number
   currency: string
   method: PaymentMethod
   status: PaymentStatus

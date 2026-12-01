@@ -35,6 +35,8 @@ export function FollowUpPaymentCard({
   const {
     active,
     amount,
+    feeTotal,
+    balanceDue,
     currency,
     method,
     selectMethod,
@@ -65,7 +67,7 @@ export function FollowUpPaymentCard({
         ? 'Your previous payment was refunded. Pay again to keep this follow-up.'
         : active?.status === 'EXPIRED' || active?.status === 'VOID'
           ? 'Your previous checkout is no longer active. Start a new payment to keep this slot.'
-          : 'Your follow-up slot is reserved. Pay the consultation fee to confirm it.'
+          : 'Your follow-up slot is reserved. Pay the 40% down payment to confirm it; the balance is due at the clinic.'
   const payLabel =
     active && !isPending && !isPaid
       ? `Pay again (${formatMoney(amount, currency)})`
@@ -77,7 +79,7 @@ export function FollowUpPaymentCard({
         <View style={styles.headerCopy}>
           <Text style={styles.eyebrow}>FOLLOW-UP PAYMENT</Text>
           <Text style={styles.title}>
-            {isPaid ? 'Payment received' : 'Complete your payment'}
+            {isPaid ? 'Down payment received' : 'Complete your payment'}
           </Text>
         </View>
         <View style={[styles.pill, { backgroundColor: status.bg }]}>
@@ -88,7 +90,16 @@ export function FollowUpPaymentCard({
       </View>
 
       <Text style={styles.amount}>{formatMoney(amount, currency)}</Text>
-      <Text style={styles.meta}>Consultation fee · due before {deadline}</Text>
+      <Text style={styles.meta}>Down payment due before {deadline}</Text>
+
+      <View style={styles.receiptRow}>
+        <Text style={styles.receiptLabel}>Consultation fee</Text>
+        <Text style={styles.receiptValue}>{formatMoney(feeTotal, currency)}</Text>
+      </View>
+      <View style={styles.receiptRow}>
+        <Text style={styles.receiptLabel}>Remaining at clinic</Text>
+        <Text style={styles.receiptValue}>{formatMoney(balanceDue, currency)}</Text>
+      </View>
 
       {isPaid ? (
         <View style={styles.stateBlock}>

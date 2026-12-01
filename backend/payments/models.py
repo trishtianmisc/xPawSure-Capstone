@@ -25,6 +25,12 @@ class PaymentProvider(models.TextChoices):
     CASH = 'CASH', 'Cash'
 
 
+class PaymentKind(models.TextChoices):
+    FULL = 'FULL', 'Full payment'
+    DOWN_PAYMENT = 'DOWN_PAYMENT', 'Down payment'
+    BALANCE = 'BALANCE', 'Remaining balance'
+
+
 class PaymentEventType(models.TextChoices):
     CREATED = 'CREATED', 'Created'
     PAID = 'PAID', 'Paid'
@@ -63,6 +69,10 @@ class Payment(models.Model):
     )
     pay_amount = models.DecimalField(
         max_digits=10, decimal_places=2, db_column='PAY_AMOUNT',
+    )
+    pay_kind = models.CharField(
+        max_length=16, choices=PaymentKind.choices, default=PaymentKind.FULL,
+        db_index=True, db_column='PAY_KIND',
     )
     pay_currency = models.CharField(
         max_length=3, default='PHP', db_column='PAY_CURRENCY',

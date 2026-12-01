@@ -95,7 +95,7 @@ flowchart TD
 | From | Action | To | Notes |
 |---|---|---|---|
 | PENDING | Confirm | CONFIRMED | Owner mobile bookings only. Past-time confirm is rejected. |
-| CONFIRMED | Check In | CHECKED_IN | Sets `apt_checked_in_at`. |
+| CONFIRMED | Check In | CHECKED_IN | Sets `apt_checked_in_at`; when a balance is due, the receptionist must confirm it was paid and record the method. |
 | CHECKED_IN / IN_PROGRESS | Complete | COMPLETED | Sets `apt_completed_at`. |
 | PENDING / CONFIRMED / CHECKED_IN | Cancel with reason | CANCELLED | Slot released to `AVAILABLE`; owner notified. |
 | CONFIRMED (past time) | Mark No-Show | NO_SHOW | Slot released to `AVAILABLE`. |

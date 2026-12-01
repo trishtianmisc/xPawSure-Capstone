@@ -25,6 +25,7 @@ import type { OwnerSlot } from '../../../features/appointment/types'
 import { useCancelPayment } from '../../../features/payment/hooks/useCancelPayment'
 import { useCreateCheckout } from '../../../features/payment/hooks/useCreateCheckout'
 import { usePayment } from '../../../features/payment/hooks/usePayment'
+import { downPaymentAmount, remainingBalance } from '../../../features/payment/lib/amounts'
 import { formatMoney } from '../../../features/payment/lib/format'
 import { OWNER_METHODS } from '../../../features/payment/lib/methods'
 import type { Payment, PaymentMethod } from '../../../features/payment/types'
@@ -176,6 +177,9 @@ export default function BookAppointmentScreen() {
   )
   // Once a checkout exists the poll is the source of truth about its status.
   const payment = livePayment ?? checkout
+  const feeTotal = payment?.fee_total ?? consultationFee
+  const downPayment = payment?.down_payment ?? downPaymentAmount(consultationFee)
+  const balanceDue = payment?.balance_due ?? remainingBalance(consultationFee)
   useEffect(() => {
     if (livePayment && livePayment.status !== checkout?.status) {
       setCheckout(livePayment)
@@ -715,12 +719,22 @@ export default function BookAppointmentScreen() {
               <SummaryRow label="Time" value={slot ? formatTime(slot.vsl_start_time) : '—'} />
               <SummaryRow label="Skin scan" value={screening?.disease ?? '—'} />
               {requiresPayment ? (
-                <View style={styles.summaryFeeRow}>
-                  <Text style={styles.summaryFeeLabel}>Consultation fee</Text>
-                  <Text style={styles.summaryFeeValue}>
-                    {formatMoney(consultationFee, payment?.currency ?? 'PHP')}
-                  </Text>
-                </View>
+                <>
+                  <View style={styles.summaryFeeRow}>
+                    <Text style={styles.summaryFeeLabel}>Consultation fee</Text>
+                    <Text style={styles.summaryFeeValue}>
+                      {formatMoney(feeTotal, payment?.currency ?? 'PHP')}
+                    </Text>
+                  </View>
+                  <SummaryRow
+                    label="Down payment today"
+                    value={formatMoney(downPayment, payment?.currency ?? 'PHP')}
+                  />
+                  <SummaryRow
+                    label="Balance at clinic"
+                    value={formatMoney(balanceDue, payment?.currency ?? 'PHP')}
+                  />
+                </>
               ) : null}
             </View>
 
@@ -745,10 +759,18 @@ export default function BookAppointmentScreen() {
         {step === PAYMENT_STEP && (
           <View style={styles.list}>
             <View style={styles.feeCard}>
-              <Text style={styles.feeLabel}>Consultation fee</Text>
+              <Text style={styles.feeLabel}>Down payment</Text>
               <Text style={styles.feeAmount}>
-                {formatMoney(payment?.amount ?? consultationFee, payment?.currency ?? 'PHP')}
+                {formatMoney(payment?.amount ?? downPayment, payment?.currency ?? 'PHP')}
               </Text>
+              <SummaryRow
+                label="Consultation fee"
+                value={formatMoney(feeTotal, payment?.currency ?? 'PHP')}
+              />
+              <SummaryRow
+                label="Balance at clinic"
+                value={formatMoney(balanceDue, payment?.currency ?? 'PHP')}
+              />
               <View style={styles.summaryDivider} />
               <SummaryRow label="Clinic" value={clinicName ?? '—'} />
               <SummaryRow label="Pet" value={screening?.pet_name ?? 'Your pet'} />
@@ -882,7 +904,7 @@ export default function BookAppointmentScreen() {
                   ? payment.status === 'PENDING'
                     ? 'Open checkout page'
                     : `Pay again (${formatMoney(payment.amount, payment.currency)})`
-                  : `Pay ${formatMoney(consultationFee, 'PHP')} & book`}
+                  : `Pay ${formatMoney(downPayment, 'PHP')} & book`}
               </Text>
             )}
           </Pressable>
