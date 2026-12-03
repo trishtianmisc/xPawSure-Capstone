@@ -48,6 +48,12 @@
         }
       ],
       [
+        "expo-camera",
+        {
+          "cameraPermission": "XPawSure uses your camera so you can take a picture of your pet's skin for AI screening."
+        }
+      ],
+      [
         "expo-build-properties",
         {
           "android": {

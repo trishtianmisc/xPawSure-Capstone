@@ -13,6 +13,16 @@ export const SCREENING_THRESHOLDS = {
   FEATURE_SIMILARITY_HIGH: 0.30,
 } as const
 
+/** Maximum number of images in one screening session. */
+export const MAX_SCREENING_IMAGES = 5
+
+/**
+ * Minimum number of validated (suitable) images required before a screening
+ * may run. At exactly this minimum the capture screen shows an informational
+ * notice; below it submission is blocked.
+ */
+export const MIN_VALID_IMAGES = 3
+
 export const SCREENING_STATE_MESSAGES: Record<ScreeningResultState, { title: string; message: string }> = {
   DISEASE_DETECTED: {
     title: 'Possible Condition Detected',

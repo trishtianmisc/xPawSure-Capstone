@@ -96,6 +96,14 @@ class AiScreening(models.Model):
     # Never used for prediction, confidence, ranking, review, or booking.
     ais_symptom_answers = models.JSONField(null=True, blank=True, db_column='AIS_SYMPTOM_ANSWERS')
 
+    # Consolidated multi-image aggregation. Scores are percent (0-100),
+    # index-aligned with the model's class order; counts describe the photo
+    # session that produced the single consolidated result. Null for legacy
+    # single-image and image-less screenings.
+    ais_aggregated_scores = models.JSONField(null=True, blank=True, db_column='AIS_AGGREGATED_SCORES')
+    ais_image_count = models.PositiveIntegerField(null=True, blank=True, db_column='AIS_IMAGE_COUNT')
+    ais_valid_image_count = models.PositiveIntegerField(null=True, blank=True, db_column='AIS_VALID_IMAGE_COUNT')
+
     ais_created_at = models.DateTimeField(auto_now_add=True, db_index=True, db_column='AIS_CREATED_AT')
 
     class Meta:
@@ -113,26 +121,42 @@ class AiScreening(models.Model):
 
 
 class AiScreeningImage(models.Model):
-    """Exactly one stored image per screening.
+    """One stored image row per analyzed photo of a screening.
 
-    The image URL and storage path are kept separately so the Supabase and
-    local-development storage backends can both be supported.
+    A screening has one photo (legacy single-image flow) or three to five
+    photos (multi-image flow). ``asi_order`` is the stable slot index within
+    the session: order 0 is the cover image referenced by the screening-level
+    Claude fields. The image URL and storage path are kept separately so
+    storage location can change without losing the object reference.
     """
 
     asi_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False, db_column='ASI_ID')
-    ais_id = models.OneToOneField(
-        AiScreening, on_delete=models.CASCADE, related_name='image', db_column='AIS_ID',
+    ais_id = models.ForeignKey(
+        AiScreening, on_delete=models.CASCADE, related_name='images', db_column='AIS_ID',
     )
+    asi_order = models.PositiveIntegerField(default=0, db_column='ASI_ORDER')
     asi_url = models.TextField(db_column='ASI_URL')
     asi_storage_path = models.CharField(max_length=500, db_column='ASI_STORAGE_PATH')
     asi_content_type = models.CharField(max_length=50, db_column='ASI_CONTENT_TYPE')
     asi_size_bytes = models.PositiveIntegerField(db_column='ASI_SIZE_BYTES')
     asi_sha256 = models.CharField(max_length=64, db_index=True, db_column='ASI_SHA256')
+    # Per-image percent score vector (0-100), index-aligned with the model's
+    # class order. Null for legacy single-image screenings.
+    asi_scores = models.JSONField(null=True, blank=True, db_column='ASI_SCORES')
+    # The independent Claude review result for this specific photo.
+    asi_claude_result = models.JSONField(null=True, blank=True, db_column='ASI_CLAUDE_RESULT')
     asi_created_at = models.DateTimeField(auto_now_add=True, db_column='ASI_CREATED_AT')
 
     class Meta:
         managed = True
         db_table = 'AI_SCREENING_IMAGE'
+        ordering = ['asi_order']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['ais_id', 'asi_order'],
+                name='uniq_ais_screening_image_order',
+            ),
+        ]
 
     def __str__(self):
         return f'Image for screening {self.ais_id}'

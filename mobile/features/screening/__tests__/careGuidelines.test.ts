@@ -151,7 +151,11 @@ describe('results UI no longer renders the Independent Image Review', () => {
   })
 
   it('uses a simple Scan label instead of implementation details', () => {
-    assert.match(resultSource, /<Text style=\{styles\.timestamp\}>Scan<\/Text>/)
+    // The timestamp slot shows a plain label — never a formatted date/time —
+    // and now doubles as the analyzed-photo counts row for multi-image runs.
+    assert.match(resultSource, /<Text style=\{styles\.timestamp\}>/)
+    assert.match(resultSource, /Photos analyzed: \$\{validImageCount\} of \$\{submittedImageCount\}/)
+    assert.match(resultSource, /'Scan'/)
     assert.doesNotMatch(resultSource, /image validation and on-device model/)
   })
 

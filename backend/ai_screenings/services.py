@@ -101,7 +101,7 @@ class ScreeningService:
             AiScreening.objects.filter(
                 ais_id=screening_id,
                 pet_id__own_id=owner_profile,
-            ).select_related('dis_id', 'pet_id', 'image'),
+            ).select_related('dis_id', 'pet_id').prefetch_related('images'),
         ).first()
 
     @staticmethod
@@ -131,36 +131,56 @@ class ScreeningService:
     def create_screening(pet, user, prediction, confidence, model_version,
                          inference_time_ms=None, device=None,
                          claude_payload=None, image=None,
-                         symptom_answers=None) -> AiScreening:
-        """Persist one screening with its single image and both AI outputs.
+                         symptom_answers=None,
+                         images=None, claude_payloads=None,
+                         image_scores=None, aggregated_scores=None,
+                         image_count=None, valid_image_count=None) -> AiScreening:
+        """Persist one screening with its photo(s) and both AI outputs.
 
         The on-device prediction and the Claude result are stored separately.
         The cross-analysis is a deterministic comparison only; it does not
         change either result or produce a combined probability.
         `symptom_answers` is supplementary display data only and never
         influences the prediction, confidence, status, or cross-analysis.
+
+        Multi-image sessions pass `images`/`claude_payloads` lists (aligned,
+        cover first) plus the per-image scores and the consolidated
+        aggregates; the legacy `image`/`claude_payload` single-image keywords
+        remain supported. Every uploaded photo must carry an approved Claude
+        validation — never a subset.
         """
-        if image is not None:
-            result = (
-                claude_payload.get('result')
-                if isinstance(claude_payload, dict) else None
+        if images is None:
+            images = [image] if image is not None else []
+        if claude_payloads is None:
+            claude_payloads = (
+                [claude_payload] if claude_payload is not None else [None] * len(images)
             )
-            if (
-                not isinstance(claude_payload, dict)
-                or claude_payload.get('status') != ClaudeAnalysisStatus.OK
-                or not isinstance(result, dict)
-                or result.get('image_suitability') != IMAGE_SUITABILITY_SUITABLE
-                or result.get('screening_eligibility') != SCREENING_ELIGIBILITY_ELIGIBLE
-            ):
-                raise ValueError(
-                    'Image screening requires an approved Claude validation.',
+        if len(claude_payloads) != len(images):
+            raise ValueError('Each uploaded image requires its Claude validation result.')
+
+        if images:
+            for payload in claude_payloads:
+                result = (
+                    payload.get('result')
+                    if isinstance(payload, dict) else None
                 )
+                if (
+                    not isinstance(payload, dict)
+                    or payload.get('status') != ClaudeAnalysisStatus.OK
+                    or not isinstance(result, dict)
+                    or result.get('image_suitability') != IMAGE_SUITABILITY_SUITABLE
+                    or result.get('screening_eligibility') != SCREENING_ELIGIBILITY_ELIGIBLE
+                ):
+                    raise ValueError(
+                        'Image screening requires an approved Claude validation.',
+                    )
 
         try:
             disease = ScreeningService.resolve_disease(prediction)
         except UnknownDiseaseError:
             raise ValueError(f'Unknown disease label: {prediction}')
 
+        cover_payload = claude_payloads[0] if claude_payloads else None
         claude_status = ClaudeAnalysisStatus.NOT_REQUESTED
         claude_model = None
         claude_result = None
@@ -168,17 +188,17 @@ class ScreeningService:
         claude_latency_ms = None
         claude_input_tokens = None
         claude_output_tokens = None
-        if claude_payload:
-            claude_status = claude_payload['status']
-            claude_model = claude_payload.get('model')
+        if cover_payload:
+            claude_status = cover_payload['status']
+            claude_model = cover_payload.get('model')
             claude_result = (
-                claude_payload.get('result')
+                cover_payload.get('result')
                 if claude_status == ClaudeAnalysisStatus.OK else None
             )
-            claude_analyzed_at = claude_payload.get('analyzed_at')
-            claude_latency_ms = claude_payload.get('latency_ms')
-            claude_input_tokens = claude_payload.get('input_tokens')
-            claude_output_tokens = claude_payload.get('output_tokens')
+            claude_analyzed_at = cover_payload.get('analyzed_at')
+            claude_latency_ms = cover_payload.get('latency_ms')
+            claude_input_tokens = cover_payload.get('input_tokens')
+            claude_output_tokens = cover_payload.get('output_tokens')
 
         cross_status, cross_summary = compare_analyses(
             disease.dis_code, disease.dis_name, claude_status, claude_result,
@@ -204,10 +224,29 @@ class ScreeningService:
             ais_cross_analysis_status=cross_status,
             ais_cross_analysis_summary=cross_summary,
             ais_symptom_answers=symptom_answers,
+            ais_aggregated_scores=aggregated_scores,
+            ais_image_count=image_count,
+            ais_valid_image_count=valid_image_count,
         )
 
-        if image is not None:
-            store_screening_image(screening, image)
+        for order, image_data in enumerate(images):
+            payload = claude_payloads[order]
+            store_screening_image(
+                screening,
+                image_data,
+                order=order,
+                scores=(
+                    image_scores[order]
+                    if image_scores is not None and order < len(image_scores)
+                    else None
+                ),
+                claude_result=(
+                    payload.get('result')
+                    if isinstance(payload, dict)
+                    and payload.get('status') == ClaudeAnalysisStatus.OK
+                    else None
+                ),
+            )
 
         _audit(
             user_id=str(user.usr_id),
@@ -224,7 +263,9 @@ class ScreeningService:
                 'source': ScreeningSource.DEVICE,
                 'claude_status': claude_status,
                 'cross_analysis_status': cross_status,
-                'has_image': image is not None,
+                'has_image': bool(images),
+                'image_count': image_count,
+                'valid_image_count': valid_image_count,
             },
         )
 

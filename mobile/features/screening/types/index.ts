@@ -170,4 +170,16 @@ export interface CreateScreeningPayload {
   claude_token?: string
   /** Display-ready supplementary rows; never affects AI fields. */
   symptom_answers?: { question: string; answer: string }[]
+  /** Multi-image session: analyzed photo URIs, cover first. */
+  image_uris?: string[]
+  /** Per-image Claude tokens aligned with `image_uris` ("" when no review). */
+  claude_tokens?: string[]
+  /** Per-image percent score vectors aligned with `image_uris`. */
+  image_scores?: number[][]
+  /** Consolidated mean scores in percent, index-aligned with class order. */
+  aggregated_scores?: number[]
+  /** Photos present in the session when the run started. */
+  image_count?: number
+  /** Photos actually analyzed for this consolidated result. */
+  valid_image_count?: number
 }

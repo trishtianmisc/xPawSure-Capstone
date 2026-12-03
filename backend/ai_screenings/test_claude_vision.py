@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import io
+import json
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -654,15 +655,10 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             **self._auth(OWNER_EMAIL),
         )
 
-    @override_settings(
-        SUPABASE_URL='https://test.supabase.co',
-        SUPABASE_SERVICE_ROLE_KEY='test-service-key',
-    )
-    @patch('ai_screenings.image_service.SupabaseStorageService.upload')
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
     def test_create_with_image_and_claude_token_persists_both_outputs(self, mock_upload):
         mock_upload.return_value = (
-            'https://test.supabase.co/storage/v1/object/public/'
-            'screening-images/screenings/abc.jpg'
+            '/media/screening-images/screenings/abc.jpg'
         )
         image_content = image_bytes()
         image = upload_from_bytes(image_content)
@@ -708,11 +704,9 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             'screening-images',
         )
 
-    @override_settings(SUPABASE_URL='', SUPABASE_SERVICE_ROLE_KEY='')
-    @patch('ai_screenings.image_service.default_storage')
-    def test_local_storage_fallback_with_validated_image(self, mock_storage):
-        mock_storage.save.return_value = 'screenings/local.jpg'
-        mock_storage.url.return_value = '/media/screenings/local.jpg'
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
+    def test_local_storage_fallback_with_validated_image(self, mock_upload):
+        mock_upload.return_value = '/media/screening-images/screenings/local.jpg'
 
         response = self._create()
 
@@ -723,7 +717,7 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             CrossAnalysisStatus.COMPATIBLE,
         )
         self.assertTrue(response.data['image']['url'].startswith('http://testserver/media/'))
-        mock_storage.save.assert_called_once()
+        mock_upload.assert_called_once()
 
     def test_failed_claude_validation_cannot_be_saved(self):
         image_content = image_bytes()
@@ -928,13 +922,9 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             CrossAnalysisStatus.INSUFFICIENT_EVIDENCE,
         )
 
-    @override_settings(
-        SUPABASE_URL='https://test.supabase.co',
-        SUPABASE_SERVICE_ROLE_KEY='test-service-key',
-    )
-    @patch('ai_screenings.image_service.SupabaseStorageService.upload')
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
     def test_list_exposes_both_outputs_and_image_reference(self, mock_upload):
-        mock_upload.return_value = 'https://test.supabase.co/image.jpg'
+        mock_upload.return_value = '/media/screening-images/screenings/abc.jpg'
         self._create()
 
         response = self.client.get('/api/owner/screenings/', **self._auth(OWNER_EMAIL))
@@ -942,4 +932,190 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
         row = response.data['results'][0]
         self.assertEqual(row['claude']['status'], ClaudeAnalysisStatus.OK)
         self.assertEqual(row['cross_analysis']['status'], CrossAnalysisStatus.COMPATIBLE)
-        self.assertTrue(row['image']['url'].startswith('https://test.supabase.co/'))
+        self.assertIn('/media/screening-images/screenings/abc.jpg', row['image']['url'])
+
+
+class MultiImageScreeningTests(OwnerScreeningBase):
+    """The consolidated multi-image create flow (3-5 photos per session)."""
+
+    SCORES_A = [50.0, 26.0, 15.0, 5.0, 4.0]
+    SCORES_B = [40.0, 30.0, 20.0, 5.0, 5.0]
+    SCORES_C = [60.0, 20.0, 10.0, 5.0, 5.0]
+    # Server-recomputed mean of A/B/C (denominator = the actual photo count).
+    MEAN = [50.0, 25.33, 15.0, 5.0, 4.67]
+
+    def _contents(self, count=3):
+        palette = [(180, 80, 80), (80, 180, 80), (80, 80, 180), (160, 160, 60), (60, 60, 160), (120, 120, 120)]
+        return [image_bytes(color=palette[index % len(palette)]) for index in range(count)]
+
+    def _tokens_for(self, contents, outcomes=None):
+        tokens = []
+        for index, content in enumerate(contents):
+            outcome_value = outcomes[index] if outcomes else None
+            tokens.append(issue_claude_token(
+                user_id=self.owner_user.usr_id,
+                image_sha256=hashlib.sha256(content).hexdigest(),
+                outcome=outcome_value or outcome(),
+            ))
+        return tokens
+
+    def _multi_data(self, contents, tokens, scores=None, aggregated=None,
+                    image_count=5, valid_count=3, **overrides):
+        data = {
+            'pet_id': str(self.pet.pet_id),
+            'source': 'DEVICE',
+            'prediction': 'MANGE',
+            'confidence': '85.0',
+            'model_version': 'test-1.0.0',
+            'claude_tokens': json.dumps(tokens),
+            'image_scores': json.dumps(
+                scores if scores is not None
+                else [self.SCORES_A, self.SCORES_B, self.SCORES_C][:len(contents)]
+            ),
+            'aggregated_scores': json.dumps(
+                aggregated if aggregated is not None else self.MEAN
+            ),
+            'image_count': str(image_count),
+            'valid_image_count': str(valid_count),
+            'image': [
+                upload_from_bytes(content, name=f'skin{index}.jpg')
+                for index, content in enumerate(contents)
+            ],
+        }
+        data.update(overrides)
+        return data
+
+    def _post(self, data):
+        return self.client.post(
+            '/api/owner/screenings/',
+            data=data,
+            format='multipart',
+            **self._auth(OWNER_EMAIL),
+        )
+
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
+    def test_three_photos_persist_all_images_and_aggregates(self, mock_upload):
+        mock_upload.return_value = '/media/screening-images/screenings/multi.jpg'
+        contents = self._contents()
+
+        response = self._post(self._multi_data(contents, self._tokens_for(contents)))
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(len(response.data['images']), 3)
+        self.assertEqual(response.data['images'][0]['scores'], self.SCORES_A)
+        self.assertEqual(response.data['aggregated_scores'], self.MEAN)
+        self.assertEqual(response.data['image_count'], 5)
+        self.assertEqual(response.data['valid_image_count'], 3)
+        self.assertEqual(response.data['claude']['status'], ClaudeAnalysisStatus.OK)
+        self.assertEqual(
+            response.data['image']['sha256'],
+            hashlib.sha256(contents[0]).hexdigest(),
+        )
+        self.assertEqual(mock_upload.call_count, 3)
+
+        screening = AiScreening.objects.get(ais_id=response.data['ais_id'])
+        stored = list(screening.images.all())
+        self.assertEqual(len(stored), 3)
+        self.assertEqual([img.asi_order for img in stored], [0, 1, 2])
+        self.assertEqual(
+            [img.asi_scores for img in stored],
+            [self.SCORES_A, self.SCORES_B, self.SCORES_C],
+        )
+        self.assertIsNotNone(stored[0].asi_claude_result)
+        self.assertEqual(screening.ais_aggregated_scores, self.MEAN)
+        self.assertEqual(screening.ais_image_count, 5)
+        self.assertEqual(screening.ais_valid_image_count, 3)
+        # Screening-level Claude fields describe the cover photo only.
+        self.assertEqual(screening.ais_claude_result, stored[0].asi_claude_result)
+
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
+    def test_list_exposes_every_photo_of_the_session(self, mock_upload):
+        mock_upload.return_value = '/media/screening-images/screenings/multi.jpg'
+        contents = self._contents()
+        self._post(self._multi_data(contents, self._tokens_for(contents)))
+
+        response = self.client.get('/api/owner/screenings/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = response.data['results'][0]
+        self.assertEqual(len(row['images']), 3)
+        self.assertEqual(row['images'][1]['scores'], self.SCORES_B)
+        self.assertEqual(row['aggregated_scores'], self.MEAN)
+
+    def test_two_photos_are_rejected(self):
+        contents = self._contents(count=2)
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_count=2, valid_count=2),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_six_photos_are_rejected(self):
+        contents = self._contents(count=6)
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_count=5, valid_count=5),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_short_token_list_is_rejected(self):
+        contents = self._contents()
+        tokens = self._tokens_for(contents)[:2]
+        response = self._post(self._multi_data(contents, tokens))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('every uploaded photo', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_token_for_another_photo_is_rejected(self):
+        contents = self._contents()
+        tokens = self._tokens_for(contents)
+        tokens[1] = tokens[0]
+        response = self._post(self._multi_data(contents, tokens))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('does not match this image', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_missing_image_scores_is_rejected(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_scores='null'),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_aggregated_scores_mismatch_is_rejected(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), aggregated=[10.0, 10.0, 10.0, 10.0, 10.0]),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('aggregated_scores', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_valid_image_count_must_match_uploads(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), valid_count=2),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('valid_image_count', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_image_count_below_upload_count_is_rejected(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_count=2),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_one_unapproved_photo_blocks_the_session(self):
+        contents = self._contents()
+        outcomes = [
+            None,
+            outcome(status=ClaudeAnalysisStatus.TIMEOUT, result=None),
+            None,
+        ]
+        response = self._post(self._multi_data(contents, self._tokens_for(contents, outcomes)))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('not approved', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)

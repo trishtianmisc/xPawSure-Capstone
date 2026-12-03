@@ -56,24 +56,41 @@ Deviations from the original specification (deliberate):
 | — | `AI_SCREENING.AIS_IS_CORRECT`, `AIS_COMPARED_DIAGNOSIS`, `AIS_COMPARED_AT` added | Post-consultation AI-vs-vet verdict for ML training sets |
 | — | Claude review fields added to `AI_SCREENING` | Store the second independent output, usage metadata, and deterministic comparison separately |
 | `CON_ID` FK → CONSULTATION | Implemented (`ON DELETE SET NULL`) | Set when the linked consultation is saved with a diagnosis |
-| `AI_SCREENING_IMAGE` | One-to-one, exactly one stored image | The screening flow was reduced to one photo for both analyses |
+| `AI_SCREENING_IMAGE` | One-to-many (1..5 rows per screening, ordered by `ASI_ORDER`; cover = order 0) | Multi-image sessions added by migration `ai_screenings/0009`; legacy single-image screenings keep one row |
 | `USR_ID` NOT NULL | nullable (`ON DELETE SET NULL`) | Preserve dataset rows if a user row is hard-deleted |
 | — | `APPOINTMENT.APT_SCREENING_ID` added | Booking gate + vet visibility (see above) |
 
 Creation flow:
 
-1. The mobile app prepares one 512 px JPEG and sends it to the backend
-   image-validation gate.
-2. `POST /api/owner/screenings/vision-analysis/` validates the image, calls
-   Anthropic, and returns a signed result token. Nothing is persisted by this
-   endpoint.
-3. If the gate returns `image_suitability = SUITABLE` and
-   `screening_eligibility = ELIGIBLE`, the mobile app runs the on-device
-   classifier on the same JPEG.
-4. The mobile app posts the on-device result to `POST /api/owner/screenings/`
-   as multipart form data with the same JPEG and the signed token.
-5. The backend validates the image once, stores it once, and records both
-   outputs plus the deterministic cross-analysis.
+1. The mobile app prepares one 512 px JPEG per photo (slot grid; up to
+   `MAX_SCREENING_IMAGES = 5` photos) and, as each photo is added, sends it to
+   the backend image-validation gate. Exactly 2 photos is rejected in both the
+   UI and the API.
+2. `POST /api/owner/screenings/vision-analysis/` accepts exactly one photo per
+   call, validates it, calls Anthropic, and returns a signed result token bound
+   to the owner and that photo's SHA-256. Nothing is persisted by this
+   endpoint. Each photo has its own status: Pending, Validating, Valid,
+   Invalid.
+3. A photo whose gate returns `image_suitability = SUITABLE` and
+   `screening_eligibility = ELIGIBLE` is marked Valid, and the mobile app runs
+   the on-device classifier on that JPEG — one complete 5-class score vector
+   per photo. A run needs at least 3 Valid photos (`MIN_VALID_IMAGES = 3`); a
+   photo whose inference fails is marked Invalid and blocks the run until it is
+   removed or replaced — it is never silently excluded.
+4. The consolidated result is the arithmetic mean of the complete per-photo
+   vectors: `S(c) = (1/N) * sum over the N valid photos` (denominator = actual
+   number of valid photos). Top-1/Top-3 are ranked from the mean vector; there
+   is no majority voting, no averaging of Top-1 labels, and no fusion with
+   Claude. One run creates exactly one screening record.
+5. The mobile app posts the on-device result to `POST /api/owner/screenings/`
+   as multipart form data with the Valid photos (the `image` field repeated
+   once per photo), the signed tokens (`claude_tokens`), per-photo score
+   vectors (`image_scores`), the mean vector (`aggregated_scores`), and the
+   session counts (`image_count`, `valid_image_count`).
+6. The backend validates every photo once, stores every Valid photo,
+   recomputes the mean from `image_scores` (rejecting a mismatch > 0.5), and
+   records both outputs plus the deterministic cross-analysis on exactly one
+   screening row.
 
 If the gate rejects the image, the classifier is not run and no prediction is
 shown. If the gate fails, the classifier is not run and the owner gets a retry
@@ -193,6 +210,9 @@ If the owner later visits a clinic, the screening may be linked to a Consultatio
 | AIS_CLAUDE_OUTPUT_TOKENS | INTEGER | NULL |
 | AIS_CROSS_ANALYSIS_STATUS | ENUM | DEFAULT `INSUFFICIENT_EVIDENCE` |
 | AIS_CROSS_ANALYSIS_SUMMARY | TEXT | NULL |
+| AIS_AGGREGATED_SCORES | JSONB | NULL — consolidated mean score vector (percent, class order); `null` for legacy single-image/image-less screenings (added in migration `ai_screenings/0009`) |
+| AIS_IMAGE_COUNT | INTEGER | NULL — photos in the session when the run started; `null` for legacy screenings (added in `0009`) |
+| AIS_VALID_IMAGE_COUNT | INTEGER | NULL — photos actually analyzed (equals the uploaded file count in a multi-image request); `null` for legacy screenings (added in `0009`) |
 | AIS_CREATED_AT | TIMESTAMP | DEFAULT NOW() |
 
 ---
@@ -260,8 +280,11 @@ AI predictions and both AI outputs are immutable.
 
 Model version must always be recorded.
 
-A new screening has at most one image. The image is validated (MIME, file
-signature, size, pixel count) before it is sent to the review service or stored.
+A new screening has 1-5 images (1 = legacy single-image flow, 3-5 =
+multi-image flow; exactly 2 is rejected and more than 5 is rejected). A run
+requires at least 3 Valid photos (`MIN_VALID_IMAGES = 3`). Each image is
+validated (MIME, file signature, size, pixel count) before it is sent to the
+review service or stored.
 
 The signed Claude result token is bound to the owner and the image SHA-256; it
 expires after the configured lifetime. A token cannot be reused with a different
@@ -332,10 +355,18 @@ AI_SCREENING
 
 Purpose
 
-Stores the single image submitted for a screening. The same image bytes are used
-by the on-device classifier and by the backend review.
+Stores each photo submitted for a screening (1-5 rows). The same image bytes
+are used by the on-device classifier and by the backend review.
 
-Relationship: one-to-one with `AI_SCREENING`.
+Relationship: one-to-many with `AI_SCREENING` (1..5 rows; reverse relation
+ordered by `ASI_ORDER`, unique together (`AIS_ID`, `ASI_ORDER`)). Migration
+`ai_screenings/0009` changed `AIS_ID` from a one-to-one field (related_name
+`image`) to a foreign key (related_name `images`) and added `ASI_ORDER`,
+`ASI_SCORES`, and `ASI_CLAUDE_RESULT`. The first valid photo (`ASI_ORDER =
+0`) is the cover: its Claude token/result populate the screening-level
+`AIS_CLAUDE_*` fields and the deterministic cross-analysis. Every photo keeps
+its own review result (`ASI_CLAUDE_RESULT`) and its own score vector
+(`ASI_SCORES`).
 
 ---
 
@@ -344,22 +375,32 @@ Relationship: one-to-one with `AI_SCREENING`.
 | Column | Type | Constraints |
 |---------|------|-------------|
 | ASI_ID | UUID | PK |
-| AIS_ID | UUID | FK → AI_SCREENING, UNIQUE |
+| AIS_ID | UUID | FK → AI_SCREENING (unique with `ASI_ORDER`) |
+| ASI_ORDER | INTEGER | NOT NULL, DEFAULT 0 — slot index within the session (0 = cover); added in migration `ai_screenings/0009` |
 | ASI_URL | TEXT | NOT NULL |
 | ASI_STORAGE_PATH | VARCHAR(500) | NOT NULL |
 | ASI_CONTENT_TYPE | VARCHAR(50) | NOT NULL |
 | ASI_SIZE_BYTES | INTEGER | NOT NULL |
 | ASI_SHA256 | VARCHAR(64) | NOT NULL, INDEXED |
+| ASI_SCORES | JSONB | NULL — complete 5-class score vector for this photo (percent, 0-100, class order); `null` for legacy single-image rows (added in `0009`) |
+| ASI_CLAUDE_RESULT | JSONB | NULL — this photo's own independent Claude review result; `null` for legacy single-image rows (added in `0009`) |
 | ASI_CREATED_AT | TIMESTAMP | DEFAULT NOW() |
 
 ---
 
 # Business Rules
 
-A screening created through the current flow must contain exactly one image.
+A screening created through the current flow contains 1-5 images: 1 photo
+(legacy single-image flow) or 3-5 photos (multi-image flow; exactly 2 photos
+is rejected with `400`, and more than 5 is rejected with `400`). A run
+requires at least 3 Valid photos (`MIN_VALID_IMAGES = 3`); a photo whose
+on-device inference fails is marked Invalid and blocks the run until it is
+removed or replaced — it is never silently excluded. One run creates exactly
+one `AI_SCREENING` row, not one record per photo. Legacy single-image and
+image-less screenings keep `null` in `AIS_AGGREGATED_SCORES`,
+`AIS_IMAGE_COUNT`, and `AIS_VALID_IMAGE_COUNT`.
 
-Supabase Storage is used when configured; local Django media storage is the
-development/test fallback.
+Local Django media storage is used for screening images (`screening-images` bucket directory under `MEDIA_ROOT`).
 
 The image URL and storage path are stored separately so either backend can be
 used.
@@ -406,27 +447,31 @@ Select Pet
 
 ↓
 
-Capture One Image
+Capture 1 or 3-5 Photos
 
 ↓
 
-Prepare One 512 px JPEG
+Prepare One 512 px JPEG per Photo
 
 ↓
 
-On-device EfficientNetB0 Inference
+Per-Photo Claude Image Review (one vision-analysis call per photo)
 
 +
 
-Independent Backend Image Review
+On-device EfficientNetB0 Inference on every Valid photo
 
 ↓
 
-Display Both Results Separately
+Mean-Vector Consolidation (one consolidated result)
 
 ↓
 
-Save AI Screening (single image + both outputs)
+Display Consolidated Result + Care Guidelines
+
+↓
+
+Save AI Screening (1-5 photos + both outputs, one record per run)
 
 ↓
 

@@ -395,7 +395,8 @@ Never
 
 Always
 
-- Validate exactly one image per screening
+- Validate every photo of a 1-5 photo screening session (a run needs at
+  least 3 valid photos; exactly 2 photos is invalid)
 - Record model version
 - Store prediction and review history independently
 - Treat agreement between outputs as non-confirmation

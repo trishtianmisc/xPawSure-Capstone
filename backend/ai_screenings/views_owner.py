@@ -14,13 +14,21 @@ from ai_screenings.claude_service import (
 from ai_screenings.claude_token import ClaudeTokenError, issue_claude_token, read_claude_token
 from ai_screenings.image_service import InvalidScreeningImage, read_screening_image
 from ai_screenings.models import AiScreening, ClaudeAnalysisStatus
-from ai_screenings.serializers import CreateScreeningSerializer, ScreeningSerializer
+from ai_screenings.serializers import (
+    SCORE_CLASS_COUNT,
+    CreateScreeningSerializer,
+    ScreeningSerializer,
+)
 from ai_screenings.services import ScreeningService
 from appointments.models import Appointment, AppointmentStatus
 from core.permissions import IsOwner
-from core.storage_service import SupabaseStorageError
+from core.storage_service import MediaStorageError
 from owners.models import OwnerProfile
 from pets.models import Pet
+
+# One screening carries 1 photo (legacy flow) or 3-5 photos (multi-image
+# flow); two photos is never a valid session size.
+MAX_SCREENING_IMAGES = 5
 
 
 def _parse_uuid(value):
@@ -53,6 +61,30 @@ def _single_uploaded_image(request, required=False):
     return uploads[0]
 
 
+def _uploaded_images(request):
+    """Return every screening photo uploaded under the 'image' field.
+
+    Unlike `_single_uploaded_image` (the per-call vision gate), the create
+    endpoint accepts a whole photo session: 1, or 3-5 files.
+    """
+    if len(request.FILES) == 0:
+        return []
+    if set(request.FILES.keys()) != {'image'}:
+        raise InvalidScreeningImage(
+            'Photos must be uploaded using the "image" field.',
+        )
+    uploads = request.FILES.getlist('image')
+    if len(uploads) == 2:
+        raise InvalidScreeningImage(
+            'Provide either 1 photo or 3-5 photos for a screening.',
+        )
+    if len(uploads) > MAX_SCREENING_IMAGES:
+        raise InvalidScreeningImage(
+            f'At most {MAX_SCREENING_IMAGES} photos may be uploaded per screening.',
+        )
+    return uploads
+
+
 class OwnerScreeningListCreateView(APIView):
     permission_classes = [IsOwner]
     throttle_classes = [ScopedRateThrottle]
@@ -76,7 +108,7 @@ class OwnerScreeningListCreateView(APIView):
         # fans out into per-screening appointment lookups.
         qs = ScreeningService.with_consultation_links(AiScreening.objects.filter(
             pet_id__own_id=owner_profile,
-        ).select_related('dis_id', 'pet_id', 'image').annotate(
+        ).select_related('dis_id', 'pet_id').prefetch_related('images').annotate(
             is_booked=Exists(
                 Appointment.objects.filter(
                     apt_screening=OuterRef('ais_id'),
@@ -137,7 +169,7 @@ class OwnerScreeningListCreateView(APIView):
             )
 
         try:
-            upload = _single_uploaded_image(request)
+            uploads = _uploaded_images(request)
         except InvalidScreeningImage as exc:
             return Response(
                 {'detail': str(exc)},
@@ -174,28 +206,46 @@ class OwnerScreeningListCreateView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            image_data = (
-                read_screening_image(upload) if upload is not None else None
-            )
-
-            claude_payload = None
-            token = validated.get('claude_token', '')
-            if image_data is not None and not token:
+            try:
+                image_datas = [read_screening_image(upload) for upload in uploads]
+            except InvalidScreeningImage as exc:
                 return Response(
-                    {
-                        'detail': (
-                            'Image validation is required before on-device screening. '
-                            'Upload the photo for review first.'
-                        ),
-                    },
+                    {'detail': str(exc)},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            if token:
-                if image_data is None:
+            photo_count = len(image_datas)
+
+            # One signed validation token per uploaded photo.
+            if photo_count == 0:
+                if validated.get('claude_token'):
                     return Response(
                         {'detail': 'An image is required when a Claude analysis token is supplied.'},
                         status=status.HTTP_400_BAD_REQUEST,
                     )
+                tokens = []
+            elif photo_count == 1:
+                single_token = validated.get('claude_token', '')
+                if not single_token:
+                    return Response(
+                        {
+                            'detail': (
+                                'Image validation is required before on-device screening. '
+                                'Upload the photo for review first.'
+                            ),
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                tokens = [single_token]
+            else:
+                tokens = validated.get('claude_tokens') or []
+                if len(tokens) != photo_count:
+                    return Response(
+                        {'detail': 'A validation token is required for every uploaded photo.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            claude_payloads = []
+            for image_data, token in zip(image_datas, tokens):
                 try:
                     claude_payload = read_claude_token(
                         token,
@@ -224,6 +274,55 @@ class OwnerScreeningListCreateView(APIView):
                         },
                         status=status.HTTP_400_BAD_REQUEST,
                     )
+                claude_payloads.append(claude_payload)
+
+            # Multi-image aggregates: the device computes the mean vector,
+            # the server recomputes it from the per-image scores as an
+            # integrity check and stores the verified value.
+            image_scores = None
+            aggregated_scores = None
+            session_image_count = None
+            valid_image_count = None
+            if photo_count >= 3:
+                image_scores = validated.get('image_scores')
+                client_aggregated = validated.get('aggregated_scores')
+                if not isinstance(image_scores, list) or len(image_scores) != photo_count:
+                    return Response(
+                        {'detail': 'image_scores must contain one score vector per uploaded photo.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if not isinstance(client_aggregated, list):
+                    return Response(
+                        {'detail': 'aggregated_scores is required for multi-image screenings.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                aggregated_scores = [
+                    round(
+                        sum(vector[class_index] for vector in image_scores) / photo_count,
+                        2,
+                    )
+                    for class_index in range(SCORE_CLASS_COUNT)
+                ]
+                if any(
+                    abs(server - client) > 0.5
+                    for server, client in zip(aggregated_scores, client_aggregated)
+                ):
+                    return Response(
+                        {'detail': 'aggregated_scores does not match the uploaded image scores.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                valid_image_count = validated.get('valid_image_count')
+                if valid_image_count != photo_count:
+                    return Response(
+                        {'detail': 'valid_image_count must match the number of uploaded photos.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                session_image_count = validated.get('image_count') or photo_count
+                if session_image_count < photo_count:
+                    return Response(
+                        {'detail': 'image_count must be at least the number of uploaded photos.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
             screening = ScreeningService.create_screening(
                 pet=pet,
@@ -233,8 +332,12 @@ class OwnerScreeningListCreateView(APIView):
                 model_version=model_version,
                 inference_time_ms=validated.get('inference_time_ms'),
                 device=validated.get('device'),
-                claude_payload=claude_payload,
-                image=image_data,
+                images=image_datas,
+                claude_payloads=claude_payloads,
+                image_scores=image_scores,
+                aggregated_scores=aggregated_scores,
+                image_count=session_image_count,
+                valid_image_count=valid_image_count,
                 symptom_answers=validated.get('symptom_answers'),
             )
         except InvalidScreeningImage as exc:
@@ -247,7 +350,7 @@ class OwnerScreeningListCreateView(APIView):
                 {'detail': str(exc)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        except SupabaseStorageError:
+        except MediaStorageError:
             return Response(
                 {'detail': 'The screening image could not be stored.'},
                 status=status.HTTP_502_BAD_GATEWAY,

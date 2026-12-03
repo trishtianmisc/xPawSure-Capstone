@@ -1,7 +1,8 @@
 import { useCallback, useRef, useState } from 'react'
 
-import { loadModel, runScreening, isReady } from '../services/tensorflow.service'
+import { loadModel, runMultiScreening, runScreening, isReady } from '../services/tensorflow.service'
 import type { ScreeningResult } from '../types/ai.types'
+import { ScreeningImageAnalysisError } from '../types/ai.types'
 
 interface UseAIScreeningReturn {
   isModelLoaded: boolean
@@ -11,6 +12,11 @@ interface UseAIScreeningReturn {
   result: ScreeningResult | null
   screeningError: string | null
   screenImage: (imageUri: string) => Promise<ScreeningResult>
+  /**
+   * Consolidated multi-image screening: analyzes every supplied (already
+   * validated) image and returns ONE result with averaged class scores.
+   */
+  screenImages: (imageUris: string[]) => Promise<ScreeningResult>
   reset: () => void
 }
 
@@ -62,6 +68,30 @@ export function useAIScreening(): UseAIScreeningReturn {
     }
   }, [ensureModel])
 
+  const screenImages = useCallback(
+    async (imageUris: string[]): Promise<ScreeningResult> => {
+      setIsScreening(true)
+      setScreeningError(null)
+      setResult(null)
+
+      try {
+        await ensureModel()
+        const screeningResult = await runMultiScreening(imageUris)
+        setResult(screeningResult)
+        return screeningResult
+      } catch (error) {
+        const message = `Screening failed: ${error}`
+        setScreeningError(message)
+        // Keep the typed error so the capture screen can mark the failing slot.
+        if (error instanceof ScreeningImageAnalysisError) throw error
+        throw new Error(message)
+      } finally {
+        setIsScreening(false)
+      }
+    },
+    [ensureModel],
+  )
+
   const reset = useCallback(() => {
     setResult(null)
     setScreeningError(null)
@@ -75,6 +105,7 @@ export function useAIScreening(): UseAIScreeningReturn {
     result,
     screeningError,
     screenImage,
+    screenImages,
     reset,
   }
 }

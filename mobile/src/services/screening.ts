@@ -43,6 +43,44 @@ export async function analyzeScreeningImage(
 }
 
 export async function createScreening(payload: CreateScreeningPayload): Promise<Screening> {
+  // Multi-image session: repeated `image` fields plus the per-image review
+  // tokens, per-image scores, and the consolidated aggregates.
+  if (payload.image_uris && payload.image_uris.length > 1) {
+    const form = new FormData()
+    form.append('pet_id', payload.pet_id)
+    form.append('source', payload.source)
+    form.append('prediction', payload.prediction)
+    form.append('confidence', String(payload.confidence))
+    form.append('model_version', payload.model_version)
+    if (payload.inference_time_ms !== undefined) {
+      form.append('inference_time_ms', String(payload.inference_time_ms))
+    }
+    if (payload.device) form.append('device', payload.device)
+    if (payload.claude_token) form.append('claude_token', payload.claude_token)
+    if (payload.symptom_answers && payload.symptom_answers.length > 0) {
+      form.append('symptom_answers', JSON.stringify(payload.symptom_answers))
+    }
+    form.append('claude_tokens', JSON.stringify(payload.claude_tokens ?? []))
+    form.append('image_scores', JSON.stringify(payload.image_scores ?? []))
+    if (payload.aggregated_scores) {
+      form.append('aggregated_scores', JSON.stringify(payload.aggregated_scores))
+    }
+    form.append('image_count', String(payload.image_count ?? payload.image_uris.length))
+    form.append('valid_image_count', String(payload.valid_image_count ?? payload.image_uris.length))
+    payload.image_uris.forEach((uri, index) => {
+      form.append('image', {
+        uri,
+        name: `screening_${index}.jpg`,
+        type: 'image/jpeg',
+      } as unknown as Blob)
+    })
+
+    const { data } = await http.post('/owner/screenings/', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+    return data
+  }
+
   if (payload.image_uri) {
     const form = new FormData()
     form.append('pet_id', payload.pet_id)

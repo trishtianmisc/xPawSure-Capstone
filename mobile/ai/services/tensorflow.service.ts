@@ -4,9 +4,17 @@ import { Asset } from 'expo-asset'
 import { File } from 'expo-file-system'
 
 import { MODEL_INFO } from '../constants/diseases'
-import type { ModelInfo, Prediction, ScreeningResult } from '../types/ai.types'
+import type {
+  ImageInferenceDetail,
+  ModelInfo,
+  Prediction,
+  ScreeningImageReport,
+  ScreeningResult,
+} from '../types/ai.types'
+import { ScreeningImageAnalysisError } from '../types/ai.types'
 import { SCREENING_THRESHOLDS, SCREENING_STATE_MESSAGES } from '../constants/diseases'
 import { Normalization, Rescaling } from './customLayers'
+import { aggregateClassScores, meanOf, toPercentScore } from './aggregation'
 import { determineScreeningState } from './screeningState'
 import { validateWeightsSize } from './weightsValidation'
 
@@ -131,10 +139,15 @@ function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB))
 }
 
-export async function runInference(
+/**
+ * Runs the classifier on one preprocessed image and returns the raw outputs.
+ * Shared by the single-image and multi-image paths so preprocessing,
+ * normalization, class ordering, and score interpretation stay identical.
+ */
+export async function inferImageDetail(
   imageTensor: tf.Tensor4D,
   modelInfo?: ModelInfo,
-): Promise<ScreeningResult> {
+): Promise<ImageInferenceDetail> {
   if (!model || !combinedModel) {
     throw new Error('Model not loaded. Call loadModel() first.')
   }
@@ -153,26 +166,66 @@ export async function runInference(
     console.log(`[TF SCREENING] Feature similarity: ${featureSimilarity.toFixed(4)}`)
   }
 
-  const predictions: Prediction[] = Array.from(probabilities).map((prob, i) => ({
+  const scores = Array.from(probabilities)
+
+  const predictions: Prediction[] = scores.map((prob, i) => ({
     disease: modelInfo?.labels[i] ?? (`CLASS_${i}` as any),
-    confidence: Math.round(prob * 10000) / 100,
+    confidence: toPercentScore(prob),
     label: modelInfo?.labels[i] ?? `Class ${i}`,
   }))
 
   predictions.sort((a, b) => b.confidence - a.confidence)
 
-  const { state, stateMessage } = determineScreeningState(predictions, featureSimilarity)
+  return { scores, predictions, featureSimilarity, inferenceTimeMs }
+}
 
-  console.log(`[TF SCREENING] RESULT: sim=${featureSimilarity.toFixed(3)} state=${state} top=${predictions[0].label} ${predictions[0].confidence}% inference=${inferenceTimeMs}ms`)
+export async function runInference(
+  imageTensor: tf.Tensor4D,
+  modelInfo?: ModelInfo,
+): Promise<ScreeningResult> {
+  const detail = await inferImageDetail(imageTensor, modelInfo)
+
+  const { state, stateMessage } = determineScreeningState(
+    detail.predictions,
+    detail.featureSimilarity,
+  )
+
+  console.log(`[TF SCREENING] RESULT: sim=${detail.featureSimilarity.toFixed(3)} state=${state} top=${detail.predictions[0]?.label ?? '-'} ${detail.predictions[0]?.confidence ?? 0}% inference=${detail.inferenceTimeMs}ms`)
 
   return {
-    predictions,
-    topPrediction: predictions[0],
-    inferenceTimeMs,
+    predictions: detail.predictions,
+    topPrediction: detail.predictions[0],
+    inferenceTimeMs: detail.inferenceTimeMs,
     modelVersion: modelInfo?.version ?? 'unknown',
     state,
     stateMessage,
+    aggregatedScores: detail.scores.map(toPercentScore),
+    meanFeatureSimilarity: detail.featureSimilarity,
+    validImageCount: 1,
+    imageReports: [],
   }
+}
+
+interface ImageQualityStats {
+  mean: number
+  variance: number
+  ok: boolean
+}
+
+/** Local brightness/variance quality check — the pre-existing single-image gates. */
+async function measureImageQuality(imageTensor: tf.Tensor4D): Promise<ImageQualityStats> {
+  const moments = tf.moments(imageTensor)
+  const meanVal = (await moments.mean.data())[0]
+  const variance = (await moments.variance.data())[0]
+  moments.mean.dispose()
+  moments.variance.dispose()
+
+  const ok =
+    meanVal >= SCREENING_THRESHOLDS.IMAGE_MIN_BRIGHTNESS &&
+    meanVal <= SCREENING_THRESHOLDS.IMAGE_MAX_BRIGHTNESS &&
+    variance >= SCREENING_THRESHOLDS.IMAGE_MIN_VARIANCE
+
+  return { mean: meanVal, variance, ok }
 }
 
 export async function runScreening(
@@ -186,39 +239,111 @@ export async function runScreening(
   const imageTensor = await preprocessImage(imageUri, modelInfo.inputSize)
 
   try {
-    const moments = tf.moments(imageTensor)
-    const meanVal = (await moments.mean.data())[0]
-    const variance = (await moments.variance.data())[0]
-    moments.mean.dispose()
-    moments.variance.dispose()
+    const quality = await measureImageQuality(imageTensor)
+    console.log(`[TF SCREENING] Image quality: mean=${quality.mean.toFixed(1)} variance=${quality.variance.toFixed(1)}`)
 
-    console.log(`[TF SCREENING] Image quality: mean=${meanVal.toFixed(1)} variance=${variance.toFixed(1)}`)
-
-    if (meanVal < SCREENING_THRESHOLDS.IMAGE_MIN_BRIGHTNESS || meanVal > SCREENING_THRESHOLDS.IMAGE_MAX_BRIGHTNESS) {
-      console.log(`[TF SCREENING] INVALID_IMAGE: brightness ${meanVal.toFixed(1)} outside [${SCREENING_THRESHOLDS.IMAGE_MIN_BRIGHTNESS}, ${SCREENING_THRESHOLDS.IMAGE_MAX_BRIGHTNESS}]`)
+    if (!quality.ok) {
+      console.log(`[TF SCREENING] INVALID_IMAGE: mean=${quality.mean.toFixed(1)} variance=${quality.variance.toFixed(1)}`)
       return {
         predictions: [],
         inferenceTimeMs: 0,
         modelVersion: modelInfo.version,
         state: 'INVALID_IMAGE',
         stateMessage: SCREENING_STATE_MESSAGES.INVALID_IMAGE.message,
-      }
-    }
-
-    if (variance < SCREENING_THRESHOLDS.IMAGE_MIN_VARIANCE) {
-      console.log(`[TF SCREENING] INVALID_IMAGE: variance ${variance.toFixed(1)} < ${SCREENING_THRESHOLDS.IMAGE_MIN_VARIANCE}`)
-      return {
-        predictions: [],
-        inferenceTimeMs: 0,
-        modelVersion: modelInfo.version,
-        state: 'INVALID_IMAGE',
-        stateMessage: SCREENING_STATE_MESSAGES.INVALID_IMAGE.message,
+        aggregatedScores: [],
+        validImageCount: 1,
+        imageReports: [],
       }
     }
 
     return await runInference(imageTensor, modelInfo)
   } finally {
     imageTensor.dispose()
+  }
+}
+
+/**
+ * Multi-image screening: runs EVERY submitted image through the exact same
+ * preprocessing, quality gates, and EfficientNetB0 inference as the
+ * single-image path, then averages the complete class-score vectors.
+ *
+ * Only images that already passed suitability validation may be passed in —
+ * this function does not perform (and never replaces) the backend Claude
+ * eligibility review. It never performs classification itself beyond the
+ * on-device EfficientNet model.
+ *
+ * If any individual image fails the local quality gates or inference throws,
+ * the whole run aborts with ScreeningImageAnalysisError carrying the failing
+ * index — the caller must surface it so the user can remove or replace that
+ * image (the image is never silently dropped from the aggregation).
+ */
+export async function runMultiScreening(
+  imageUris: readonly string[],
+  modelInfo: ModelInfo = MODEL_INFO,
+): Promise<ScreeningResult> {
+  if (imageUris.length === 0) {
+    throw new Error('runMultiScreening requires at least one image.')
+  }
+  if (!isModelLoaded) {
+    await loadModel()
+  }
+
+  const details: ImageInferenceDetail[] = []
+  const reports: ScreeningImageReport[] = []
+  let totalInferenceMs = 0
+
+  for (let index = 0; index < imageUris.length; index++) {
+    const uri = imageUris[index]
+    let imageTensor: tf.Tensor4D | null = null
+    try {
+      imageTensor = await preprocessImage(uri, modelInfo.inputSize)
+
+      const quality = await measureImageQuality(imageTensor)
+      console.log(`[TF SCREENING] image ${index + 1}/${imageUris.length}: mean=${quality.mean.toFixed(1)} variance=${quality.variance.toFixed(1)}`)
+      if (!quality.ok) {
+        throw new ScreeningImageAnalysisError(index, 'quality')
+      }
+
+      const detail = await inferImageDetail(imageTensor, modelInfo)
+      details.push(detail)
+      reports.push({
+        uri,
+        scores: detail.scores,
+        featureSimilarity: detail.featureSimilarity,
+      })
+      totalInferenceMs += detail.inferenceTimeMs
+    } catch (error) {
+      if (error instanceof ScreeningImageAnalysisError) throw error
+      throw new ScreeningImageAnalysisError(index, 'inference', error)
+    } finally {
+      imageTensor?.dispose()
+    }
+  }
+
+  const { aggregatedScores, predictions } = aggregateClassScores(
+    details.map((d) => d.scores),
+    modelInfo.labels,
+  )
+  const meanFeatureSimilarity = meanOf(reports.map((r) => r.featureSimilarity))
+  const { state, stateMessage } = determineScreeningState(predictions, meanFeatureSimilarity)
+
+  console.log(
+    `[TF SCREENING] MULTI RESULT: n=${reports.length} sim=${meanFeatureSimilarity.toFixed(3)} ` +
+      `state=${state} top=${predictions[0]?.label ?? '-'} ${predictions[0]?.confidence ?? 0}% ` +
+      `inference=${totalInferenceMs}ms`,
+  )
+
+  return {
+    predictions,
+    topPrediction: predictions[0],
+    inferenceTimeMs: totalInferenceMs,
+    modelVersion: modelInfo.version,
+    state,
+    stateMessage,
+    aggregatedScores,
+    meanFeatureSimilarity,
+    imageReports: reports,
+    validImageCount: reports.length,
   }
 }
 

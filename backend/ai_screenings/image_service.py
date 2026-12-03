@@ -4,12 +4,10 @@ import logging
 from dataclasses import dataclass
 
 from django.conf import settings
-from django.core.files.base import ContentFile
-from django.core.files.storage import default_storage
 from PIL import Image, UnidentifiedImageError
 
 from ai_screenings.models import AiScreeningImage
-from core.storage_service import SupabaseStorageError, SupabaseStorageService
+from core.storage_service import MediaStorageError, MediaStorageService
 
 logger = logging.getLogger(__name__)
 
@@ -94,52 +92,49 @@ def read_screening_image(uploaded_file) -> ScreeningImageData:
     )
 
 
-def _supabase_configured() -> bool:
-    return bool(settings.SUPABASE_URL and settings.SUPABASE_SERVICE_ROLE_KEY)
+def store_screening_image(
+    screening,
+    image: ScreeningImageData,
+    order: int = 0,
+    scores=None,
+    claude_result=None,
+) -> AiScreeningImage:
+    """Store one image under local MEDIA_ROOT and attach it to the screening.
 
-
-def store_screening_image(screening, image: ScreeningImageData) -> AiScreeningImage:
-    """Store one image and attach it to the screening.
-
-    Supabase Storage is used when configured; local Django media storage keeps
-    development and tests working without cloud credentials.
+    ``order`` is the slot index within the photo session (0 = cover).
+    ``scores`` is the per-image percent score vector; ``claude_result`` is
+    that photo's independent review result. Both are null for legacy
+    single-image screenings.
     """
-    object_path = SupabaseStorageService.build_object_path(
+    object_path = MediaStorageService.build_object_path(
         f'screenings/{screening.ais_id}', image.extension,
     )
-    bucket = settings.SUPABASE_STORAGE_BUCKET_SCREENING_IMAGES
-    stored_name = ''
-    used_supabase = _supabase_configured()
+    bucket = settings.STORAGE_BUCKET_SCREENING_IMAGES
+    storage_name = f'{bucket}/{object_path}'
 
-    if used_supabase:
-        image_url = SupabaseStorageService.upload(
-            bucket=bucket,
-            file_bytes=image.content,
-            content_type=image.content_type,
-            object_path=object_path,
-        )
-    else:
-        stored_name = default_storage.save(
-            object_path, ContentFile(image.content),
-        )
-        image_url = default_storage.url(stored_name)
+    image_url = MediaStorageService.upload(
+        bucket=bucket,
+        file_bytes=image.content,
+        content_type=image.content_type,
+        object_path=object_path,
+    )
 
     try:
         return AiScreeningImage.objects.create(
             ais_id=screening,
+            asi_order=order,
             asi_url=image_url,
-            asi_storage_path=object_path if used_supabase else stored_name,
+            asi_storage_path=storage_name,
             asi_content_type=image.content_type,
             asi_size_bytes=image.size_bytes,
             asi_sha256=image.sha256,
+            asi_scores=scores,
+            asi_claude_result=claude_result,
         )
     except Exception:
         # Do not leave a stored object behind if the database insert fails.
         try:
-            if used_supabase:
-                SupabaseStorageService.delete(bucket, object_path)
-            elif stored_name:
-                default_storage.delete(stored_name)
+            MediaStorageService.delete(bucket, object_path)
         except Exception as cleanup_error:  # pragma: no cover - defensive
             logger.warning('Screening image cleanup failed: %s', cleanup_error)
         raise

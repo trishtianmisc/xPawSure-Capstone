@@ -182,7 +182,7 @@ If applicable:
 
 If applicable:
 
-☐ Image validation (exactly one image)
+☐ Image validation (every photo of a 1-5 photo session; minimum 3 valid to run)
 
 ☐ Image preprocessing
 

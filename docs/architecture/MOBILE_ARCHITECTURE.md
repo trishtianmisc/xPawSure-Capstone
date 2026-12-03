@@ -99,13 +99,49 @@ Owners may view and edit their pets' information after registration.
 
 The core feature of the mobile application.
 
-The owner captures or selects exactly one photo of their dog's skin condition.
-The app prepares one 512 px JPEG and sends it first to the backend
-image-validation gate.
+The owner adds up to 5 photos of their dog's skin condition in a slot grid
+(`MAX_SCREENING_IMAGES = 5`). Each photo is independently validated by the
+backend image-validation gate the moment it is added — one
+`POST /api/owner/screenings/vision-analysis/` call per photo, each returning a
+signed token bound to the owner and the photo's SHA-256. Every photo has its
+own status: **Pending**, **Validating**, **Valid**, **Invalid**. Running the
+screening requires at least 3 Valid photos (`MIN_VALID_IMAGES = 3`); exactly 2
+photos is never a valid session size (both in the UI and the API → 400). A
+photo whose on-device inference later fails is marked Invalid and blocks the
+run until it is removed or replaced — it is never silently excluded. The app
+prepares one 512 px JPEG per photo for the gate.
+
+Capture guidance (real-time, advisory):
+
+- Tapping **Take Photo** (or a slot's camera action) opens an in-app
+  `CameraView` modal (`expo-camera`) instead of the system camera app
+  (`features/screening/components/CameraGuidanceModal.tsx`)
+- While the preview is open, `useCameraGuidance` samples one tiny snapshot
+  every ~1.5 s (`takePictureAsync` at low quality), resizes it to 160 px, and
+  analyzes it **on-device only** — no Claude call, no backend request, no
+  classifier run
+- `frameAnalysis.ts` computes sharpness (Laplacian variance) plus a
+  skin/fur-tone region mask (coverage, centre coverage, centroid offset,
+  edge touch); `cameraGuidance.ts` classifies the frame as TOO_FAR, GOOD,
+  TOO_CLOSE, POOR_FRAMING, or BLURRY and stabilizes the banner (a state must
+  hold 2 consecutive samples before the message switches, so it never
+  flickers)
+- The banner shows the fixed guidance messages (e.g. "Move closer to the
+  affected skin area."), colour-coded red/green/yellow/orange, above a subtle
+  corner-bracket framing guide
+- This is **approximate framing and image-quality guidance, not lesion
+  detection** — black/white coats and unusual lighting weaken the tone
+  heuristic. The final captured photo still goes through the existing
+  per-image backend validation, which remains authoritative
+- Capture is never blocked: when the banner shows a warning, the shutter asks
+  "Adjust your shot" with **Cancel / Capture Anyway**. Gallery selection and
+  the 5-image workflow are unchanged
+- After 3 consecutive sample failures the loop stops and the banner reports
+  "Live guidance unavailable" — the shutter keeps working
 
 Backend image validation (Anthropic):
 
-- Runs before the on-device classifier
+- Runs before the on-device classifier, once per added photo
 - Returns `image_suitability`, `screening_eligibility`, a screening message,
   visible features, image-quality observations, condition assessment, and a
   veterinary recommendation
@@ -115,9 +151,20 @@ Backend image validation (Anthropic):
 
 On-device classifier (TensorFlow.js):
 
-- Runs only when the gate returns `SUITABLE` and `ELIGIBLE`
+- Runs only on Valid photos (the gate returned `SUITABLE` and `ELIGIBLE` for
+  that photo)
+- Runs on every Valid photo, producing one complete 5-class score vector per
+  photo (percent, 0-100, 2 dp)
 - Returns the predicted condition, confidence score, top N predictions, and
   model version
+- The consolidated result is the arithmetic mean of the complete per-photo
+  vectors: `S(c) = (1/N) * sum over the N valid photos` (the denominator is
+  the actual number of valid photos); Top-1/Top-3 are ranked from the mean
+  vector. There is no majority voting, no averaging of Top-1 labels, and no
+  fusion with Claude — the classifier and the Claude review remain independent
+- One run produces one consolidated prediction/confidence, one
+  care-guidelines card, and one saved screening session (not one record per
+  photo)
 
 Both results are still processed separately. The backend records its
 deterministic cross-analysis for audit and history only — it is no longer
@@ -152,13 +199,15 @@ Saving persists the raw AI prediction and confidence plus the display-only
 `symptom_answers` rows (shown on the result and details screens); the stored
 answers are never read back into the AI path.
 
-If the gate rejects the photo, the UI shows the explanation and an option to
-upload another image; no prediction is shown. If the gate fails, the classifier
-is not run and a retry/error message is shown. If the classifier fails after
-approval, no prediction is fabricated and the image-validation outcome remains
-visible.
-The user may then book a veterinary appointment; saving uploads the single image
-and both outputs after consent.
+If the gate rejects a photo, the UI shows the explanation and the photo is
+marked Invalid (replace or remove it to continue); no prediction is shown for
+it. If the gate fails, the classifier is not run on that photo and a
+retry/error message is shown. If the classifier fails after approval, that
+photo is marked Invalid and blocks the run until it is removed or replaced —
+no prediction is fabricated and the image-validation outcome remains visible.
+The user may then book a veterinary appointment; saving uploads the Valid
+photos and both outputs (plus the session metadata: per-photo score vectors,
+the consolidated mean vector, and the image counts) after consent.
 
 ---
 
@@ -523,37 +572,47 @@ TensorFlow.js runs the bundled EfficientNetB0 classifier on the device.
 
 Screening pipeline:
 
-User captures exactly one image
+User adds up to 5 photos in a slot grid (1 or 3-5; exactly 2 rejected)
 
 ↓
 
-Prepare one 512 px JPEG
+Prepare one 512 px JPEG per photo
 
 ↓
 
-Send the same JPEG to `POST /api/owner/screenings/vision-analysis/`
+Send each JPEG to `POST /api/owner/screenings/vision-analysis/`
+(one call per photo; per-photo status: Pending → Validating → Valid / Invalid)
 
 ↓
 
-Claude image-validation gate
+Claude image-validation gate (per photo; signed token per photo)
 
 ↓
 
-If `SUITABLE` + `ELIGIBLE`:
-
-Image preprocessing (resize to 224 × 224, normalize)
-
-↓
-
-TensorFlow.js Layers model
+At least 3 Valid photos? (`MIN_VALID_IMAGES = 3`; a photo whose inference
+fails is marked Invalid and blocks the run until removed or replaced)
 
 ↓
 
-Post-processing (softmax, thresholds)
+For each Valid photo: image preprocessing (resize to 224 × 224, normalize)
 
 ↓
 
-Display on-device result
+TensorFlow.js Layers model — one complete 5-class score vector per photo
+
+↓
+
+Post-processing (softmax → one complete percent vector per photo, 0-100, 2 dp)
+
+↓
+
+Consolidated result = arithmetic mean of the per-photo vectors:
+S(c) = (1/N) * sum over the N valid photos
+(no majority voting, no averaging of Top-1 labels, no fusion with Claude)
+
+↓
+
+Display one consolidated result + Care Guidelines card
 
 ↓ (DISEASE_DETECTED only)
 
@@ -573,9 +632,11 @@ releases. The classifier itself works offline, but image screening now requires
 the backend gate before it runs. The review requires network access and may
 return `NOT_CONFIGURED`, `TIMEOUT`, `RATE_LIMITED`, `QUOTA_EXHAUSTED`,
 `MALFORMED_RESPONSE`, or `PROVIDER_ERROR`. A review failure or non-eligible
-decision stops the classifier and shows a retry/error or gate explanation. No
-score averaging or combined disease probability is performed — neither between
-the AI outputs nor between the classifier output and questionnaire answers.
+decision stops the classifier on that photo and shows a retry/error or gate
+explanation. No combined disease probability is computed across the two AI
+outputs, and no averaging happens between the classifier output and
+questionnaire answers — only the per-photo classifier vectors of one session
+are averaged into the single consolidated result described above.
 
 ---
 

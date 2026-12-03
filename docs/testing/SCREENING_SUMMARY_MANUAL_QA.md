@@ -4,10 +4,15 @@ Status: Automated logic checks pass. Manual device verification is PENDING.
 
 Last automated run: November 2026.
 
-Scope (single-photo, AI-only primary result):
+Scope (multi-image session, AI-only primary result):
 
-- Single-photo capture (camera or gallery) and on-device quality checks
-- Claude independent image-validation gate (one review request per run)
+- Multi-image capture: 1 photo (legacy) or 3-5 photos per screening session
+  (`MAX_SCREENING_IMAGES = 5`), added via camera or gallery into a slot grid,
+  with per-photo validation status (Pending / Validating / Valid / Invalid)
+  and on-device quality checks; a run requires at least 3 Valid photos
+  (`MIN_VALID_IMAGES = 3`) and exactly 2 photos is never valid
+- Claude independent image-validation gate (one review request per photo,
+  signed token bound to owner + image SHA-256)
 - Adaptive 12-question supplementary questionnaire with early stopping
 - Result screen: AI Preliminary Screening Result as the sole primary result,
   Top-3 list, Care Guidelines (veterinarian-approved static care steps),
@@ -48,24 +53,80 @@ Jest and React Native Testing Library are not configured, so there are no compon
 
 ## Manual Scenarios
 
-### QA-01 — Single-photo capture and review overlay
+### QA-01 — Photo capture slots and review overlay
 
 Priority: High
 
 Steps:
 
 1. Select a pet and open the skin screening screen.
-2. Confirm the primary button reads `Add a photo to continue` before a photo is chosen.
-3. Tap `Take Photo`, capture a well-lit close-up of the affected skin area, and confirm the badge reads `1 photo selected` and the button changes to `Run Screening`.
-4. Tap `Gallery` and confirm `Choose Another` replaces the photo.
-5. Tap `Run Screening` and watch the overlay.
+2. Confirm the slot grid shows empty photo slots and the primary button reads `Add a photo to continue` before a photo is chosen.
+3. Tap `Take Photo`, capture a well-lit close-up of the affected skin area, and confirm the photo lands in a slot and its status moves `Pending` → `Validating` → `Valid`.
+4. Tap `Gallery` to add more photos (up to 5) and confirm the counts row updates (for example `3/5 added · 3 valid`) with each photo validated the moment it is added.
+5. With fewer than 3 Valid photos, confirm Run stays disabled and the gate message states the 3-valid-photo minimum; remove or replace a photo to satisfy it.
+6. Tap `Run Screening` and watch the overlay.
 
 Expected:
 
 - During validation the overlay reads `Checking photo...` with the hint `Independent image review is checking whether this photo is suitable for screening`.
 - After approval it reads `Running screening...` with `Validation passed. The on-device model is analyzing the same photo`.
-- Exactly one `POST /api/owner/screenings/vision-analysis/` request appears in backend logs for the run.
-- Only one photo slot exists; there is no multi-photo requirement.
+- One `POST /api/owner/screenings/vision-analysis/` request appears per photo as it is added (one vision-analysis call per photo, signed token bound to owner + image SHA-256).
+- Each photo shows its own status: `Pending`, `Validating`, `Valid`, or `Invalid`; an `Invalid` photo blocks the run until it is removed or replaced — it is never silently excluded.
+- The grid holds at most 5 photos; exactly 2 photos (or more than 5) is rejected by both UI and API with a minimum/maximum message.
+- Only `Valid` photos are uploaded when the run is saved.
+
+Status: NOT TESTED.
+
+### QA-01b — Multi-image session (3-5 photos)
+
+Priority: High
+
+Steps:
+
+1. Add 3 photos that all reach `Valid` and confirm the counts row (for example `3/5 added · 3 valid`).
+2. In a separate session, leave only 2 Valid photos and attempt to run.
+3. Let a photo fail on-device inference (or simulate the failure) so it is marked `Invalid`.
+4. Run a session with at least 3 Valid photos and inspect the result screen.
+
+Expected:
+
+- With 3 Valid photos the `Run Screening` button is enabled.
+- A session with 2 Valid photos is blocked with the minimum-3-valid-photos message; exactly 2 photos is never valid.
+- A photo marked `Invalid` after an analysis failure blocks the run until it is removed or replaced — never silently excluded.
+- The result screen shows the photo strip, `Photos analyzed: N of M`, `Top 3 Average Model Scores`, and the average image similarity row — one consolidated result (arithmetic mean of the Valid photos' complete score vectors), one care-guidelines card, one saved screening record.
+
+Status: NOT TESTED.
+
+### QA-01c — Real-time camera distance/framing guidance
+
+Priority: High
+
+Steps:
+
+1. Open the in-app camera from **Take Photo** (or an empty/replace slot) and point it at a dog's skin area from far away.
+2. Move closer until the affected area fills a reasonable part of the frame.
+3. Move excessively close so the area fills/overflows the frame.
+4. Point the camera away from the area so nothing is centred in frame.
+5. Shake the camera or cover focus so the preview is blurry.
+6. Hold steady at a good distance with the area centred and in focus.
+7. With a warning banner showing, press the shutter and choose **Capture Anyway**.
+8. Add a photo from the **Gallery** instead of the camera.
+9. Repeat the camera flow while filling several of the five slots.
+10. Complete a full session (3+ Valid photos) and run the screening.
+
+Expected:
+
+1. Banner shows red `Move closer to the affected skin area.`
+2. Banner switches (after ~2 stable samples, without flickering) to green `Good distance! Keep the affected area in focus.`
+3. Banner shows yellow `Move slightly farther away to capture the complete affected area.`
+4. Banner shows yellow `Position the affected skin area within the camera frame.`
+5. Banner shows orange `Hold your camera steady and focus on the affected area.`
+6. Banner stays green; corner-bracket framing guide and centre target are visible and do not cover the subject area.
+7. An `Adjust your shot` dialog repeats the current message with **Cancel** / **Capture Anyway**; capture is never blocked, and the captured photo still goes through the existing per-image backend validation.
+8. Gallery selection behaves exactly as before (no real-time banner is claimed for gallery images); the existing validation feedback appears after selection.
+9. The modal header shows the target slot (`Photo N of 5`); after capture the photo files into the slot and the session counts/validation statuses update as before.
+10. Screening runs normally — classifier, Top-3 aggregation, and the consolidated result are unchanged.
+11. No noticeable preview lag while sampling runs; guidance stops with `Live guidance unavailable` (shutter still works) if sampling repeatedly fails; denying camera permission shows the permission overlay with **Allow Camera Access** / **Open Settings**.
 
 Status: NOT TESTED.
 
@@ -107,7 +168,7 @@ Expected:
 - No `QUESTIONNAIRE-ONLY`, `COMBINED`, `Answer-Only`, or `Adjusted` card exists anywhere on the screen.
 - No `INDEPENDENT REVIEW` section or Claude findings card exists on the screen.
 - The bottom disclaimer says the on-device AI result is the primary prediction and questionnaire answers never modify it.
-- The header row reads `One photo · image validation and on-device model`.
+- The header row reads `N photos analyzed · image validation and on-device model` (for example `3 photos analyzed · image validation and on-device model`).
 
 Status: NOT TESTED.
 
@@ -123,7 +184,7 @@ Steps:
 
 Expected:
 
-- The multipart create request contains `image` + `claude_token` and `prediction` equal to the disease shown in the AI card, `confidence` equal to the rounded percentage shown, `model_version`, `inference_time_ms`, `source=DEVICE`, and the optional `symptom_answers` JSON rows.
+- The multipart create request contains one `image` field per Valid photo (1 field legacy, 3-5 fields multi), the per-photo `claude_tokens`, `image_scores` (5-number percent vectors per photo), server-verified `aggregated_scores`, `image_count`, `valid_image_count`, plus `prediction` equal to the disease shown in the AI card, `confidence` equal to the rounded percentage shown, `model_version`, `inference_time_ms`, `source=DEVICE`, and the optional `symptom_answers` JSON rows.
 - No refined, combined, questionnaire-only, or mode fields appear in the request; questionnaire content travels only in the display-only `symptom_answers` field (raw question/answer rows, no personal data).
 - The saved history row shows the same disease/confidence as the result screen's AI card.
 - Pre-existing historical screenings (including older combined-valued records) remain unchanged and readable.
@@ -239,8 +300,8 @@ Status: NOT TESTED.
 
 ## Regression Checklist
 
-- Exactly one photo is captured; quality checks (brightness, variance) and the Claude gate are unchanged.
-- At most one `vision-analysis` request is made per run; token verification, hashing, throttling, and timeout handling are unchanged.
+- 1 or 3-5 photos are captured per session (minimum 3 Valid to run; exactly 2 rejected); quality checks (brightness, variance) and the Claude gate are unchanged per photo.
+- One `vision-analysis` request is made per photo as it is added; token verification, hashing, throttling, and timeout handling are unchanged.
 - The AI prediction and confidence on screen and in the save payload are byte-identical to the raw classifier output.
 - Questionnaire answers never modify the displayed or saved prediction; they reach the backend only as the display-only `symptom_answers` rows.
 - Adaptive question ordering and early-stopping evaluation still run (internal only); `test:adaptive` passes.

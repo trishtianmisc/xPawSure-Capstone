@@ -2023,11 +2023,25 @@ All screenings are created from **on-device AI results** (`source: "DEVICE"`).
 Server-side mock screenings no longer exist; older `MOCK` rows were deleted
 by migration `ai_screenings.0003`.
 
-A screening uses exactly one image. The mobile app prepares one 512 px JPEG and
-first sends it to the Anthropic image-validation gate. Only when Claude marks
-the image suitable and eligible does the same image run through the on-device
-EfficientNetB0 classifier. The two results are stored separately and are never
-averaged into a combined probability.
+A screening session uses 1 photo (legacy single-image flow) or 3–5 photos
+(multi-image flow). Exactly 2 photos is never a valid session size: the
+create endpoint returns `400`, and more than 5 photos (`MAX_SCREENING_IMAGES =
+5`) also returns `400`. The mobile app prepares one 512 px JPEG per photo and
+first sends each photo — one call per photo — to the Anthropic image-validation
+gate. Only when Claude marks a photo suitable and eligible does that photo run
+through the on-device EfficientNetB0 classifier; a photo whose inference later
+fails is marked Invalid and blocks the run until it is removed or replaced. A
+run requires at least 3 Valid photos (`MIN_VALID_IMAGES = 3`).
+
+Every Valid photo produces one complete 5-class score vector (percent,
+0–100, 2 dp). The consolidated result is the arithmetic mean of those complete
+vectors, `S(c) = (1/N) * sum over the N valid photos` — the denominator is the
+actual number of valid photos — with Top-1/Top-3 ranked from the mean vector.
+There is no majority voting, no averaging of Top-1 labels, and no fusion with
+Claude: the classifier and Claude review remain independent (agreement is not
+confirmation). The two results are stored separately and are never averaged
+into a combined probability. One run creates exactly one screening record with
+one consolidated prediction/confidence and one care-guidelines card.
 
 The `prediction` and `confidence` fields are the raw on-device classifier
 output — the sole primary result. The questionnaire's display-ready answer rows
@@ -2038,9 +2052,13 @@ a request or stored field, and `symptom_answers` can never influence the AI
 outputs.
 
 Owner write endpoints are rate limited (`VISION_ANALYSIS_THROTTLE_RATE`,
-`SCREENING_CREATE_THROTTLE_RATE`). Image uploads are capped by
-`SCREENING_IMAGE_MAX_BYTES` and validated by MIME type, file signature, and
-pixel count.
+`SCREENING_CREATE_THROTTLE_RATE`). The vision-analysis endpoint accepts
+exactly ONE photo per call, and the mobile app calls it once per added photo,
+so a screening session uses up to 5 vision calls; deployments should set
+`VISION_ANALYSIS_THROTTLE_RATE=50/hour` in the backend `.env` so a session is
+not cut off mid-run (the `settings.py` default stays `10/hour`). Image uploads
+are capped by `SCREENING_IMAGE_MAX_BYTES` and validated by MIME type, file
+signature, and pixel count.
 
 ## GET /api/owner/screenings/
 
@@ -2119,6 +2137,12 @@ Response:
   ]
 }
 
+Each result also carries the multi-image session fields: `images` (every
+stored photo: `url`, `content_type`, `size_bytes`, `sha256`, `created_at`,
+`scores`), `aggregated_scores` (the stored mean vector), `image_count`, and
+`valid_image_count`. `image` is the cover photo (slot 0). The aggregate and
+count fields are `null` for legacy single-image or image-less screenings.
+
 `ais_is_correct` is `null` until a consultation with a diagnosis is saved for
 the linked appointment; it then becomes `true`/`false` (see verdict rules
 below).
@@ -2195,36 +2219,61 @@ Multipart fields:
 | `model_version` | yes | On-device model version |
 | `inference_time_ms` | no | Integer |
 | `device` | no | e.g. `android`, `ios` |
-| `image` | yes for validated screening | Exactly one file under this field |
-| `claude_token` | yes with image | Signed token from the vision-analysis endpoint |
+| `image` | yes for validated screening | Repeated once per Valid photo (1 = legacy flow, 3-5 = multi-image flow). The first Valid photo (slot 0) is the cover |
+| `claude_token` | yes with a single image | Signed token from the vision-analysis endpoint (legacy single-photo flow) |
+| `claude_tokens` | yes for multi-image | JSON array aligned with the `image` files — one signed token per photo |
+| `image_scores` | yes for multi-image | JSON array of 5-number percent vectors (0-100), one per uploaded photo |
+| `aggregated_scores` | yes for multi-image | 5 numbers (mean vector, class order); the server recomputes the mean from `image_scores` and rejects a mismatch > 0.5 |
+| `image_count` | no for multi-image | Photos in the session when the run started; must be at least the uploaded photo count |
+| `valid_image_count` | yes for multi-image | Photos actually analyzed; must equal the uploaded photo count |
 | `symptom_answers` | no | JSON string of an array of up to 12 `{"question","answer"}` rows (each string ≤ 300 chars). Display-only; multipart sends the JSON string, plain JSON requests may send the array itself |
 
 Rules:
 
-- Exactly one file may be uploaded. Multiple files, unexpected field names, or
-  an array under `image` return `400`.
+- The `image` field is repeated once per photo: 1 photo (legacy single-image
+  flow) or 3-5 photos (multi-image flow). Exactly 2 photos returns `400`
+  ("Provide either 1 photo or 3-5 photos for a screening."); more than 5
+  photos (`MAX_SCREENING_IMAGES = 5`) returns `400`. Unexpected field names
+  return `400`.
 - `symptom_answers` must be a list of at most 12 objects with exactly the
   `question` and `answer` keys, both strings of at most 300 characters.
   Anything else (non-list, extra keys, non-string or oversized values, or
   malformed JSON in multipart) returns `400` with a field-level error. The
   stored rows are supplementary display data and can never modify the
   persisted prediction, confidence, status, review outputs, or booking.
-- The file must be a valid JPEG, PNG, or WebP whose declared MIME type matches
-  its decoded format. Empty, oversized, or invalid files return `400`.
-- An uploaded image requires a signed validation token. The image SHA-256 must
-  match the token. Invalid, expired, or mismatched tokens return `400`.
-- The token must represent a completed `OK` review with
+- Every uploaded photo must be a valid JPEG, PNG, or WebP whose declared MIME
+  type matches its decoded format. Empty, oversized, or invalid files return
+  `400`.
+- Every uploaded photo requires a signed validation token. In a multi-image
+  request, `claude_tokens` must contain exactly one token per uploaded file
+  (array length equals the file count), and each token's image SHA-256 must
+  match its photo. Invalid, expired, or mismatched tokens return `400`.
+- Each token must represent a completed `OK` review with
   `image_suitability: "SUITABLE"` and `screening_eligibility: "ELIGIBLE"`.
-  Failed or non-eligible validations return `400`; no classifier result is
-  saved.
-- The image is stored once, after the screening row is created. If storage
-  fails, the row is rolled back and `502` is returned.
+  One failed or non-eligible token rejects the whole request with `400`; no
+  classifier result is saved.
+- For multi-image requests, `image_scores` must contain one 5-number vector
+  per uploaded photo and `valid_image_count` must equal the uploaded photo
+  count; `aggregated_scores` must match the server-recomputed mean of
+  `image_scores` within 0.5 per class. Violations return `400`.
+- Each image is stored after the screening row is created. If storage fails,
+  the row is rolled back and `502` is returned.
 - Reusing a token with a different image or user is rejected.
 - A legacy JSON request without an image remains accepted for backward
   compatibility and creates a screening with `claude.status:
   "NOT_REQUESTED"`.
 
-Response `201` with the screening object (see GET above).
+Response `201` with the screening object (see GET above). The response keeps
+the existing `image` object (the cover photo) and adds:
+
+- `images` — every stored photo of the session: `url`, `content_type`,
+  `size_bytes`, `sha256`, `created_at`, and `scores` (that photo's 5-number
+  percent vector)
+- `aggregated_scores` — the stored mean vector (5 numbers, class order;
+  `null` for legacy single-image/image-less screenings)
+- `image_count` — photos in the session when the run started
+- `valid_image_count` — photos actually analyzed (always equals the number of
+  uploaded files in a multi-image request)
 
 Business rules:
 
@@ -2242,11 +2291,19 @@ Business rules:
 Requires authentication (Owner role). Runs the Anthropic image-validation gate
 before any on-device screening. Nothing is persisted.
 
+This endpoint is unchanged for multi-image sessions: it accepts exactly ONE
+photo per call. The mobile app calls it once per photo as each photo is added
+to the slot grid, so a screening session uses up to 5 vision calls; each call
+returns its own signed token bound to the owner and that photo's SHA-256.
+Deployments should therefore set `VISION_ANALYSIS_THROTTLE_RATE=50/hour` in
+the backend `.env` (the `settings.py` default stays `10/hour`) so a session is
+not cut off mid-run.
+
 Request (`multipart/form-data`):
 
 | Field | Required | Notes |
 |-------|----------|-------|
-| `image` | yes | Exactly one JPEG, PNG, or WebP |
+| `image` | yes | Exactly ONE JPEG, PNG, or WebP per call |
 
 Response `200`:
 

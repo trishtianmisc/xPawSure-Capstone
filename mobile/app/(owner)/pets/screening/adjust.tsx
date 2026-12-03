@@ -40,6 +40,11 @@ export default function AdjustScreen() {
     claudeRequestFailed?: string
     deviceFailed?: string
     classifierSkipped?: string
+    imageReports?: string
+    aggregatedScores?: string
+    meanFeatureSimilarity?: string
+    validImageCount?: string
+    submittedImageCount?: string
   }>()
   const styles = useMemo(() => createStyles(colors), [colors])
 
@@ -134,6 +139,11 @@ export default function AdjustScreen() {
           claudeRequestFailed: params.claudeRequestFailed,
           deviceFailed: params.deviceFailed,
           classifierSkipped: params.classifierSkipped,
+          imageReports: params.imageReports,
+          aggregatedScores: params.aggregatedScores,
+          meanFeatureSimilarity: params.meanFeatureSimilarity,
+          validImageCount: params.validImageCount,
+          submittedImageCount: params.submittedImageCount,
         },
         finalAnswers,
         decision,
