@@ -1,7 +1,11 @@
+import threading
+import uuid
 from datetime import datetime, timedelta, timezone as dt_timezone
 from unittest import mock
 
-from django.test import TestCase
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
+from django.utils import timezone
 
 from appointments.models import Appointment, AppointmentStatus, AppointmentType
 from appointments.services import get_clinic_timezone
@@ -11,6 +15,7 @@ from notifications.services import NotificationService
 from owners.models import OwnerProfile
 from pets.models import Pet, Sex
 from users.models import StaffProfile, StaffPosition, User, UserRole
+from vaccinations.models import VaccinationRecord, VaccinationSource
 
 PASSWORD = 'TestPass123!'
 OWNER_EMAIL = 'ntfowner@example.com'
@@ -694,3 +699,193 @@ class LazyScanOnReadTests(ClinicAdminScanBase):
 
         self.assertEqual(response.status_code, 200, response.data)
         self.assertFalse(self._any_license_warnings().exists())
+
+
+class VaccinationScanBase(NotificationBase):
+
+    def setUp(self):
+        super().setUp()
+        self.due_vaccination = self._vaccination(
+            self.pet, 'Rabies', timezone.localdate() + timedelta(days=10),
+        )
+
+    def _vaccination(self, pet, name, next_due, date_given=None, series_id=None):
+        return VaccinationRecord.objects.create(
+            pet_id=pet,
+            vac_name=name,
+            vac_date_given=date_given or (timezone.localdate() - timedelta(days=365)),
+            vac_next_due=next_due,
+            vac_series_id=series_id or uuid.uuid4(),
+            vac_source=VaccinationSource.VET,
+        )
+
+    def _reminders(self, user=None):
+        queryset = Notification.objects.filter(
+            ntf_type=NotificationType.VACCINATION_REMINDER,
+        )
+        if user is not None:
+            queryset = queryset.filter(usr_id_id=user.usr_id)
+        return queryset
+
+
+class VaccinationReminderScanTests(VaccinationScanBase):
+
+    def test_list_creates_due_soon_reminder(self):
+        response = self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(response.status_code, 200, response.data)
+        titles = [row['ntf_title'] for row in response.data['results']]
+        self.assertIn('Vaccination Due Soon', titles)
+
+        reminder = self._reminders(self.owner_user).get()
+        self.assertEqual(reminder.ntf_reference_table, 'VACCINATION')
+        self.assertEqual(reminder.ntf_reference_id, self.due_vaccination.vac_id)
+
+    def test_scan_is_idempotent_across_list_and_unread_count(self):
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.client.get('/api/notifications/unread-count/', **self._auth(OWNER_EMAIL))
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(self._reminders().count(), 1)
+
+    def test_due_beyond_window_creates_nothing(self):
+        self.due_vaccination.vac_next_due = timezone.localdate() + timedelta(days=30)
+        self.due_vaccination.save(update_fields=['vac_next_due'])
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertFalse(self._reminders().exists())
+
+    def test_overdue_within_lookback_notifies(self):
+        self.due_vaccination.vac_next_due = timezone.localdate() - timedelta(days=40)
+        self.due_vaccination.save(update_fields=['vac_next_due'])
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        reminder = self._reminders(self.owner_user).get()
+        self.assertEqual(reminder.ntf_title, 'Vaccination Overdue')
+
+    def test_overdue_beyond_lookback_creates_nothing(self):
+        self.due_vaccination.vac_next_due = timezone.localdate() - timedelta(days=91)
+        self.due_vaccination.save(update_fields=['vac_next_due'])
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertFalse(self._reminders().exists())
+
+    def test_newer_dose_in_series_suppresses_older_reminder(self):
+        today = timezone.localdate()
+        self.due_vaccination.vac_next_due = today + timedelta(days=5)
+        self.due_vaccination.save(update_fields=['vac_next_due'])
+        self._vaccination(
+            self.pet, 'Rabies', today + timedelta(days=400),
+            date_given=today - timedelta(days=10),
+            series_id=self.due_vaccination.vac_series_id,
+        )
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertFalse(self._reminders().exists())
+
+    def test_due_soon_and_overdue_are_each_sent_once(self):
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(self._reminders().count(), 1)
+
+        self.due_vaccination.vac_next_due = timezone.localdate() - timedelta(days=1)
+        self.due_vaccination.save(update_fields=['vac_next_due'])
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        titles = list(self._reminders().values_list('ntf_title', flat=True))
+        self.assertEqual(sorted(titles), ['Vaccination Due Soon', 'Vaccination Overdue'])
+
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(self._reminders().count(), 2)
+
+    def test_non_owner_reads_do_not_run_scan(self):
+        self.client.get('/api/notifications/', **self._auth(VET_EMAIL))
+        self.client.get('/api/notifications/', **self._auth(RECEPTIONIST_EMAIL))
+        self.assertFalse(self._reminders().exists())
+
+    def test_unread_count_creates_reminder(self):
+        response = self.client.get(
+            '/api/notifications/unread-count/', **self._auth(OWNER_EMAIL),
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(self._reminders().count(), 1)
+
+    def test_scan_failure_never_breaks_the_bell(self):
+        with mock.patch.object(
+            NotificationService,
+            'ensure_vaccination_reminders',
+            side_effect=RuntimeError('scan failed'),
+        ):
+            response = self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(response.status_code, 200, response.data)
+
+    def test_message_carries_pet_name_and_absolute_date(self):
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        reminder = self._reminders(self.owner_user).get()
+        due = self.due_vaccination.vac_next_due
+        self.assertEqual(
+            reminder.ntf_message,
+            f"Max's Rabies is due on {due:%Y-%m-%d}, based on the next due "
+            'date in the record. Book an appointment to stay up to date.',
+        )
+
+    def test_other_owner_pet_is_not_included(self):
+        other_owner = OwnerProfile.objects.create(usr_id=self.other_user)
+        other_pet = Pet.objects.create(
+            own_id=other_owner, pet_name='Otto', pet_sex=Sex.MALE,
+        )
+        self._vaccination(other_pet, 'Rabies', timezone.localdate() + timedelta(days=3))
+
+        self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(self._reminders(self.owner_user).count(), 1)
+        self.assertEqual(self._reminders(self.other_user).count(), 0)
+
+        self.client.get('/api/notifications/', **self._auth(OTHER_EMAIL))
+        self.assertEqual(self._reminders().count(), 2)
+
+
+class VaccinationScanConcurrencyTests(TransactionTestCase):
+
+    def setUp(self):
+        stale = User.objects.filter(usr_email='concurrent-owner@example.com')
+        if stale.exists():
+            VaccinationRecord.objects.filter(
+                pet__own_id__usr_id__in=stale,
+            ).delete()
+            stale.delete()
+
+        self.owner_user = User.objects.create(
+            usr_email='concurrent-owner@example.com',
+            usr_password_hash='hashed',
+            usr_role=UserRole.OWNER,
+            usr_first_name='Cara',
+            usr_last_name='Owner',
+        )
+        owner = OwnerProfile.objects.create(usr_id=self.owner_user)
+        pet = Pet.objects.create(own_id=owner, pet_name='Dash', pet_sex=Sex.MALE)
+        self.vaccination = VaccinationRecord.objects.create(
+            pet_id=pet,
+            vac_name='Rabies',
+            vac_date_given=timezone.localdate() - timedelta(days=365),
+            vac_next_due=timezone.localdate() + timedelta(days=5),
+            vac_source=VaccinationSource.VET,
+        )
+
+    def test_two_concurrent_scans_create_one_reminder(self):
+        errors = []
+
+        def scan():
+            try:
+                NotificationService.ensure_vaccination_reminders(
+                    self.owner_user.usr_id,
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        first = threading.Thread(target=scan)
+        second = threading.Thread(target=scan)
+        first.start()
+        second.start()
+        first.join()
+        second.join()
+
+        self.assertEqual(errors, [])
+        reminders = Notification.objects.filter(
+            usr_id_id=self.owner_user.usr_id,
+            ntf_type=NotificationType.VACCINATION_REMINDER,
+        )
+        self.assertEqual(reminders.count(), 1)

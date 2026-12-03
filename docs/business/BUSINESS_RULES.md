@@ -732,8 +732,43 @@ Notify owners when:
 - Appointment rescheduled by the clinic (requires approve/cancel action)
 - Appointment reminder
 - Screening results reviewed by veterinarian
-- Vaccination due
+- Vaccination due (see the vaccination reminder rules below)
 - Consultation-fee refund recorded (`PAYMENT_REFUNDED`)
+
+Vaccination reminder rules:
+
+- Constants: `VACCINATION_DUE_SOON_DAYS = 14`, `VACCINATION_OVERDUE_LOOKBACK_DAYS = 90`
+  (defined once in `backend/vaccinations/services.py`).
+- Only the latest dose per vaccine series counts; a newer dose in the same
+  series makes the older one never due and never reminded.
+- Stage is computed from the record's next due date in clinic-local
+  (Asia/Manila) time, never UTC: `DUE_SOON` for today through today + 14 days,
+  `OVERDUE` for up to 90 days past due, otherwise no stage. Records overdue by
+  more than 90 days keep their badge but are never notified, so the first scan
+  cannot flood an owner.
+- The automatic scan deduplicates on owner, type, reference, title, and
+  message; a Due soon notification does not block the later Overdue one.
+  Messages carry absolute dates, so renewals are safe.
+- Two producers, one notification type: a lazy idempotent scan when the owner
+  opens the notification list or unread count (title `Vaccination Due Soon` /
+  `Vaccination Overdue`, in-app only), and the receptionist "Remind owner"
+  action on a due row of the Patient record page (title `Clinic reminder`,
+  naming the clinic, plus an email to the owner carrying only the clinic
+  name, pet, vaccine, and due date). Errors in the scan are logged and never
+  break the notification bell.
+- Clinic reminders deduplicate per (vaccination, stage) among clinic-sent
+  notifications only; the stage of an existing clinic reminder is derived
+  from its creation time (clinic-local calendar day) and the record's next
+  due date. Edge case: editing a record's next due date after a reminder was
+  sent changes the stage derived for that old reminder, because it is
+  recomputed from the new due date.
+- `owner_reminded` on the Patient history reflects clinic-sent reminders
+  only; the automatic scan never sets it.
+- The automatic scan is in-app only: no email, SMS, or push. Clinic reminders
+  send the same text by email after the notification is saved
+  (`transaction.on_commit`); email failures are logged, never fail the
+  request, and are not retried for that stage because the in-app
+  notification already exists.
 
 For clinic staff, notify when:
 

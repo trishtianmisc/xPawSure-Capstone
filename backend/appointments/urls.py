@@ -39,6 +39,7 @@ from pets.views_receptionist import (
     ReceptionistPetDetailView,
     ReceptionistPetHistoryView,
     ReceptionistPetListCreateView,
+    ReceptionistVaccinationRemindView,
 )
 
 urlpatterns = [
@@ -67,6 +68,7 @@ urlpatterns = [
     path('receptionist/pets/', ReceptionistPetListCreateView.as_view(), name='receptionist-pet-list-create'),
     path('receptionist/pets/<uuid:pet_id>/', ReceptionistPetDetailView.as_view(), name='receptionist-pet-detail'),
     path('receptionist/pets/<uuid:pet_id>/history/', ReceptionistPetHistoryView.as_view(), name='receptionist-pet-history'),
+    path('receptionist/vaccinations/<uuid:vac_id>/remind/', ReceptionistVaccinationRemindView.as_view(), name='receptionist-vaccination-remind'),
     path('owner/clinics/', OwnerClinicListView.as_view(), name='owner-clinic-list'),
     path('owner/vets/', OwnerVetListView.as_view(), name='owner-vet-list'),
     path('owner/slots/', OwnerAvailableSlotsView.as_view(), name='owner-available-slots'),

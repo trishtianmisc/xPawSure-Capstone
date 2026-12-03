@@ -155,6 +155,8 @@ export default function NotificationsScreen() {
     } else if (notification.ntf_reference_table === 'PAYMENT') {
       // Payment ids are not appointment ids: open the receipts list instead.
       router.push('/(owner)/payments')
+    } else if (notification.ntf_reference_table === 'VACCINATION') {
+      router.push('/(owner)/records')
     }
   }
 

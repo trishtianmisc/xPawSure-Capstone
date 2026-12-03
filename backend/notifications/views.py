@@ -43,11 +43,27 @@ def _run_license_scan(user):
         logger.warning('License expiry scan failed', exc_info=True)
 
 
+def _run_vaccination_scan(user):
+    """Best-effort, idempotent vaccination reminders for owners.
+
+    Lazy on-read: every list/unread-count call from an owner first
+    ensures due/overdue reminders exist. A scan failure must never
+    break the bell endpoints, so it is logged and swallowed.
+    """
+    if getattr(user, 'usr_role', None) != UserRole.OWNER:
+        return
+    try:
+        NotificationService.ensure_vaccination_reminders(user.usr_id)
+    except Exception:
+        logger.warning('Vaccination reminder scan failed', exc_info=True)
+
+
 class NotificationListView(APIView):
     permission_classes = [IsNotificationRecipient]
 
     def get(self, request):
         _run_license_scan(request.user)
+        _run_vaccination_scan(request.user)
         unread_only = request.query_params.get('unread_only', 'false').lower() == 'true'
         try:
             page = max(int(request.query_params.get('page', 1) or 1), 1)
@@ -89,6 +105,7 @@ class NotificationUnreadCountView(APIView):
 
     def get(self, request):
         _run_license_scan(request.user)
+        _run_vaccination_scan(request.user)
         count = NotificationService.get_unread_count(request.user.usr_id)
         return Response({'unread_count': count})
 

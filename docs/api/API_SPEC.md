@@ -536,6 +536,60 @@ rows. Any client needing those fields must use the vet or clinic-admin endpoints
 
 Read-only: the endpoint never mutates records (medical history is immutable).
 
+Each `vaccinations[]` item also carries two reminder fields computed on the
+server (the frontend never recomputes the windows):
+
+- `due_status`: `DUE_SOON` (due today through today + 14 days), `OVERDUE`
+  (up to 90 days past due), or `null` — always `null` when the row is not the
+  latest dose of its series or has no next due date. Stages use the
+  clinic-local (Asia/Manila) calendar day.
+- `owner_reminded`: `true` when a clinic-sent `Clinic reminder`
+  `VACCINATION_REMINDER` notification already exists for this record's current
+  stage. The automatic owner scan never sets this flag.
+
+## POST /api/receptionist/vaccinations/{id}/remind/
+
+Requires authentication. Receptionist only (vet, owner, and clinic admin get
+`403`).
+
+Pushes the in-app vaccination reminder to the pet's owner from the Patient
+record page. The vaccination's pet must be a patient of the receptionist's
+clinic (`404` otherwise, including unknown ids). Allowed only when the
+server-computed stage is `DUE_SOON` or `OVERDUE` — records beyond the 90-day
+lookback, more than 14 days away, or that are not the latest dose of their
+series return `400`.
+
+Creates a clinic-sent `VACCINATION_REMINDER` notification
+(`ntf_reference_table = "VACCINATION"`, `ntf_reference_id` = vaccination id,
+title `Clinic reminder`, message
+`"{clinic} reminds you: {pet}'s {vaccine} is due on {YYYY-MM-DD}. Please book an appointment."`).
+This is distinct from the automatic owner-scan notification (title
+`Vaccination Due Soon` / `Vaccination Overdue`): both may exist for the same
+vaccination and stage, and only the clinic-sent one counts for
+`owner_reminded` and `already_sent`.
+
+Dedup is per (vaccination, stage) among clinic-sent reminders only. The stage
+of an existing clinic reminder is derived from its `ntf_created_at`
+(clinic-local calendar day) together with the record's next due date, so one
+clinic reminder is sent per stage. Edge case: editing a record's next due date
+after a reminder was sent changes the stage derived for that old reminder,
+because it is recomputed from the new due date.
+
+The same text is emailed to the owner through the mail helper after the
+notification transaction commits (`transaction.on_commit`). Email failures are
+logged and never fail the request. Limitation: a failed email is not retried —
+the in-app notification already exists, so the stage is deduplicated.
+
+Response (200):
+
+```json
+{ "already_sent": false, "email_sent": true }
+```
+
+`already_sent: true` when a clinic reminder for this stage already exists —
+nothing is created and no email is sent. `email_sent` is present on the send
+path only. Errors: `400` not due, `403` wrong role, `404` not found.
+
 ---
 
 # 4A. Receptionist Owner Endpoints (Web)
@@ -2948,6 +3002,25 @@ SYSTEM.
 `PAYMENT_REFUNDED` is sent to the owner when an appointment cancellation (owner
 or receptionist) refunds a `PAID` consultation fee, and its
 `ntf_reference_table` is `PAYMENT`.
+
+`VACCINATION_REMINDER` reaches the owner when their pet's latest vaccination
+dose per series falls due (within 14 days) or is up to 90 days overdue, in
+clinic-local (Asia/Manila) time. Two kinds exist:
+
+- The automatic scan (lazy, when the owner opens the notification list or
+  unread count) creates title `Vaccination Due Soon` / `Vaccination Overdue`
+  with the recorded-due-date message, deduplicated on owner, type, reference,
+  title, and message so each stage is sent exactly once and a Due soon notice
+  never blocks the later Overdue one. It is in-app only.
+- The receptionist action `POST /api/receptionist/vaccinations/{id}/remind/`
+  creates title `Clinic reminder` naming the clinic, deduplicated per
+  (vaccination, stage) among clinic-sent reminders, and also emails the same
+  text to the owner after the transaction commits. Email failures are logged
+  and never fail the request; a failed email is not retried for that stage
+  because the in-app notification already exists.
+
+Both reference `ntf_reference_table = "VACCINATION"` with the vaccination id
+and may coexist for the same vaccination and stage. No push is sent.
 
 `APPOINTMENT_RESCHEDULED` notifications are sent to the owner when the clinic
 moves an appointment. Only the notification for the latest move carries

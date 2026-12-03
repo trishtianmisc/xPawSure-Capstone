@@ -4,17 +4,23 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { formatDateTime, formatPhone } from '../../../utils/format'
 import { useClinicSettings } from '../../clinic-profile/hooks/useClinicSettings'
-import { usePetDetail, usePetHistory } from '../hooks/usePets'
+import {
+  usePetDetail,
+  usePetHistory,
+  useRemindVaccination,
+} from '../hooks/usePets'
 import type {
   AppointmentHistoryItem,
   PetDetail,
   PetHistory,
+  VaccinationRecord,
 } from '../types/receptionist.types'
 import { PetDetailPage } from './PetDetailPage'
 
 vi.mock('../hooks/usePets', () => ({
   usePetDetail: vi.fn(),
   usePetHistory: vi.fn(),
+  useRemindVaccination: vi.fn(),
 }))
 
 vi.mock('../../clinic-profile/hooks/useClinicSettings', () => ({
@@ -107,9 +113,21 @@ const history: PetHistory = {
       notes: null,
       source: 'VET',
       created_at: '2026-01-15T10:00:00+08:00',
+      due_status: null,
+      owner_reminded: false,
     },
   ],
   appointments,
+}
+
+function historyWith(vaccinations: VaccinationRecord[]): PetHistory {
+  return { ...history, vaccinations }
+}
+
+function vaccination(
+  overrides: Partial<VaccinationRecord> = {},
+): VaccinationRecord {
+  return { ...history.vaccinations[0], ...overrides }
 }
 
 function renderPage() {
@@ -146,6 +164,11 @@ describe('PetDetailPage', () => {
     vi.mocked(useClinicSettings).mockReturnValue({
       data: { timezone: TIME_ZONE },
     } as unknown as ReturnType<typeof useClinicSettings>)
+    vi.mocked(useRemindVaccination).mockReturnValue({
+      isPending: false,
+      variables: undefined,
+      mutate: vi.fn(),
+    } as unknown as ReturnType<typeof useRemindVaccination>)
   })
 
   it('lays out summary tiles, owner contact, patient details, and history', () => {
@@ -206,6 +229,86 @@ describe('PetDetailPage', () => {
     fireEvent.click(screen.getAllByText('Completed')[0])
 
     expect(screen.getByText('appointment detail')).toBeInTheDocument()
+  })
+
+  it('offers Remind owner only on rows the server marks as due', () => {
+    vi.mocked(usePetHistory).mockReturnValue({
+      data: historyWith([
+        vaccination({ id: 'vac-due', due_status: 'DUE_SOON' }),
+        vaccination({ id: 'vac-ok', due_status: null }),
+      ]),
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+      isFetching: false,
+    } as unknown as ReturnType<typeof usePetHistory>)
+
+    renderPage()
+
+    expect(screen.getAllByRole('button', { name: 'Remind owner' })).toHaveLength(1)
+  })
+
+  it('shows Sent instead of the button once the owner has been reminded', () => {
+    vi.mocked(usePetHistory).mockReturnValue({
+      data: historyWith([
+        vaccination({ id: 'vac-due', due_status: 'DUE_SOON', owner_reminded: true }),
+      ]),
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+      isFetching: false,
+    } as unknown as ReturnType<typeof usePetHistory>)
+
+    renderPage()
+
+    expect(screen.queryByRole('button', { name: 'Remind owner' })).toBeNull()
+    expect(screen.getByText('Sent ✓')).toBeInTheDocument()
+  })
+
+  it('posts to the remind endpoint when the button is clicked', () => {
+    const mutate = vi.fn()
+    vi.mocked(useRemindVaccination).mockReturnValue({
+      isPending: false,
+      variables: undefined,
+      mutate,
+    } as unknown as ReturnType<typeof useRemindVaccination>)
+    vi.mocked(usePetHistory).mockReturnValue({
+      data: historyWith([
+        vaccination({ id: 'vac-due', due_status: 'DUE_SOON' }),
+      ]),
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+      isFetching: false,
+    } as unknown as ReturnType<typeof usePetHistory>)
+
+    renderPage()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remind owner' }))
+
+    expect(mutate).toHaveBeenCalledTimes(1)
+    expect(mutate.mock.calls[0][0]).toEqual({ vacId: 'vac-due' })
+  })
+
+  it('renders badges from the server-computed due status', () => {
+    vi.mocked(usePetHistory).mockReturnValue({
+      data: historyWith([
+        vaccination({ id: 'vac-soon', due_status: 'DUE_SOON', next_due: isoFromNow(5) }),
+        vaccination({ id: 'vac-late', due_status: 'OVERDUE', next_due: isoFromNow(-3) }),
+        vaccination({ id: 'vac-current', due_status: null, next_due: isoFromNow(60) }),
+        vaccination({ id: 'vac-ancient', due_status: null, next_due: isoFromNow(-200) }),
+      ]),
+      isLoading: false,
+      error: null,
+      refetch: vi.fn(),
+      isFetching: false,
+    } as unknown as ReturnType<typeof usePetHistory>)
+
+    renderPage()
+
+    expect(screen.getByText('Due soon')).toBeInTheDocument()
+    expect(screen.getAllByText('Overdue')).toHaveLength(2)
+    expect(screen.getByText('Up to date')).toBeInTheDocument()
   })
 })
 

@@ -2414,7 +2414,7 @@ class ReceptionistPetService:
         vaccinations = VaccinationRecord.objects.filter(
             pet_id=pet,
         ).select_related(
-            'stf_id__usr_id', 'con_id',
+            'stf_id__usr_id', 'con_id', 'pet_id__own_id',
         ).order_by('-vac_date_given', '-vac_created_at')
 
         appointments = Appointment.objects.filter(

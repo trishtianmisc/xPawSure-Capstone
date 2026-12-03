@@ -16,6 +16,6 @@ export function vaccinationStatus(
 
   const diffDays = Math.round((due - today) / 86400000)
   if (diffDays < 0) return { label: 'Overdue', tone: 'overdue' }
-  if (diffDays <= 30) return { label: `Due in ${diffDays}d`, tone: 'due' }
+  if (diffDays <= 14) return { label: `Due in ${diffDays}d`, tone: 'due' }
   return { label: 'Up to date', tone: 'ok' }
 }
