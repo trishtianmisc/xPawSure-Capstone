@@ -56,7 +56,32 @@ describe('QuickStatusAction', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'Check in' }))
-    expect(mutate).toHaveBeenCalledWith({ aptId: 'apt-2', status: 'CHECKED_IN' })
+    expect(mutate).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Yes, paid in full' }))
+    fireEvent.click(screen.getByLabelText('Cash'))
+    fireEvent.click(screen.getByRole('button', { name: 'Check in patient' }))
+
+    expect(mutate).toHaveBeenCalledWith(
+      {
+        aptId: 'apt-2',
+        status: 'CHECKED_IN',
+        balanceConfirmed: true,
+        balanceMethod: 'CASH',
+      },
+      expect.objectContaining({ onSuccess: expect.any(Function) }),
+    )
+  })
+
+  it('does not check in until the balance is confirmed', () => {
+    render(
+      <QuickStatusAction aptId="apt-2" status="CONFIRMED" scheduledAt={TODAY_LATE} />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Check in' }))
+    fireEvent.click(screen.getByRole('button', { name: 'No, not yet' }))
+
+    expect(mutate).not.toHaveBeenCalled()
   })
 
   it('disables Check in before the appointment date', () => {

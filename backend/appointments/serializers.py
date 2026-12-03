@@ -42,9 +42,18 @@ def _payment_block(obj):
     def iso(value):
         return value.isoformat() if value else None
 
+    from payments.services import PaymentService
+
+    summary = PaymentService.balance_summary(obj)
+
     return {
         'status': payment.pay_status,
         'amount': float(payment.pay_amount),
+        'kind': payment.pay_kind,
+        'fee_total': float(summary['fee_total']),
+        'down_payment': float(summary['down_payment']),
+        'balance_due': float(summary['balance_due']),
+        'balance_paid': summary['balance_paid'],
         'currency': payment.pay_currency,
         'method': payment.pay_method,
         'reference_no': payment.pay_reference,

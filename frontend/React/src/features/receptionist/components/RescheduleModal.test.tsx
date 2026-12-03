@@ -55,6 +55,7 @@ function appointment(): AppointmentDetail {
     apt_updated_at: '2026-10-01T08:00:00+08:00',
     vet_request: null,
     has_open_request: false,
+    payment: null,
   }
 }
 

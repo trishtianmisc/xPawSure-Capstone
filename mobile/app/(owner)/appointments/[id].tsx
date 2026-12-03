@@ -467,6 +467,25 @@ export default function AppointmentDetailScreen() {
             <Text style={styles.payAmount}>
               {formatMoney(payment.amount, payment.currency)}
             </Text>
+            {payment.kind === 'DOWN_PAYMENT' ? (
+              <InfoRow icon="cash" label="Payment type" value="Down payment" />
+            ) : null}
+            <InfoRow
+              icon="receipt"
+              label="Consultation fee"
+              value={formatMoney(payment.fee_total, payment.currency)}
+            />
+            {payment.kind === 'DOWN_PAYMENT' ? (
+              <InfoRow
+                icon="cash"
+                label="Balance due"
+                value={
+                  payment.balance_due > 0
+                    ? formatMoney(payment.balance_due, payment.currency)
+                    : 'Paid at clinic'
+                }
+              />
+            ) : null}
             <InfoRow icon="credit-card-outline" label="Method" value={payment.method} />
             <InfoRow icon="receipt" label="Reference" value={payment.reference_no} />
             {paidOn ? <InfoRow icon="calendar-check" label="Paid on" value={paidOn} /> : null}

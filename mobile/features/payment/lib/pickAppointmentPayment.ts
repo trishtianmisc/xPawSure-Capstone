@@ -11,14 +11,18 @@ import type { Payment } from '../types'
 export function pickAppointmentPayment(
   payments: readonly Payment[],
 ): Payment | null {
-  const paid = payments.find((payment) => payment.status === 'PAID')
+  // BALANCE rows are the 50% collected at check-in; receipts and payment
+  // actions always describe the linked down/full fee payment instead.
+  const fees = payments.filter((payment) => payment.kind !== 'BALANCE')
+
+  const paid = fees.find((payment) => payment.status === 'PAID')
   if (paid) return paid
 
-  const refunded = payments.find((payment) => payment.status === 'REFUNDED')
+  const refunded = fees.find((payment) => payment.status === 'REFUNDED')
   if (refunded) return refunded
 
-  const pending = payments.find((payment) => payment.status === 'PENDING')
+  const pending = fees.find((payment) => payment.status === 'PENDING')
   if (pending) return pending
 
-  return payments[0] ?? null
+  return fees[0] ?? null
 }

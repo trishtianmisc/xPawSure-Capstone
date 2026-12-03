@@ -15,6 +15,11 @@
 
 The Payment module collects the clinic's consultation fee.
 
+Owners pay a **50% down payment** online when booking or confirming a
+follow-up. The remaining 50% is collected by the receptionist at check-in and
+recorded as a separate `BALANCE` payment. Counter (staff) payments remain a
+single `FULL` payment.
+
 For a new booking, an Owner (mobile) creates a *checkout* for a chosen slot.
 When the payment reaches `PAID` it is attached to exactly one appointment;
 the booking endpoints refuse to create an appointment without it whenever the
@@ -53,6 +58,7 @@ when the payment settles.
 | OWN_ID | UUID | FK → OWNER_PROFILE |
 | APT_ID | UUID | FK → APPOINTMENT, NULLABLE, UNIQUE |
 | PAY_AMOUNT | DECIMAL(10,2) | NOT NULL |
+| PAY_KIND | VARCHAR(16) | NOT NULL, DEFAULT 'FULL', INDEXED |
 | PAY_CURRENCY | CHAR(3) | NOT NULL, DEFAULT 'PHP' |
 | PAY_METHOD | ENUM | NOT NULL |
 | PAY_STATUS | ENUM | NOT NULL, DEFAULT 'PENDING' |
@@ -77,9 +83,11 @@ used as PayMongo's `reference_number` (format `XPS-YYYYMMDD-XXXXXX`).
 unique across the ledger. `PAY_REFUNDED_AT` is indexed for refund reporting.
 
 `PAY_METADATA` snapshots the booking context (pet, slot, appointment type,
-booking channel) so the record stays meaningful after checkout. Follow-up
+booking channel) so the record stays meaningful after checkout. It also
+stores the fee split (`fee_total`, `down_payment`, `balance_due`). Follow-up
 checkouts add `appointment_id`, `scheduled_at`, and
-`booking_channel = "owner_follow_up"`.
+`booking_channel = "owner_follow_up"`. Balance rows use
+`booking_channel = "counter_balance"`.
 
 ---
 
@@ -115,6 +123,12 @@ PAY_STATUS
 - `REFUNDED` – full ledger refund recorded after an eligible appointment
   cancellation
 - `VOID` – an unpaid checkout was cancelled
+
+PAY_KIND
+
+- `FULL` - staff/counter payment covering the whole consultation fee
+- `DOWN_PAYMENT` - owner online payment covering 50% of the fee
+- `BALANCE` - remaining 50% recorded by reception at check-in
 
 PAY_METHOD
 
@@ -173,9 +187,11 @@ Both booking endpoints accept an optional `pay_id`:
 - `POST /api/owner/appointments/` (owner, mobile)
 
 When the clinic fee is `0`, `pay_id` is ignored. When it is greater than `0`
-the payment must be `PAID`, belong to the same clinic and owner, cover at
-least the current fee, and not be attached yet. Otherwise the request fails
-with:
+the payment must be `PAID`, belong to the same clinic and owner, and not be
+attached yet. A `FULL` payment must cover the whole fee; a `DOWN_PAYMENT`
+must cover at least the current 50% down payment. Owner bookings therefore
+pass the gate with the down payment, and the balance is collected later at
+check-in. Otherwise the request fails with:
 
 ```json
 {
@@ -196,8 +212,9 @@ failed booking never consumes the payment.
 `POST /api/owner/appointments/{id}/checkout/` starts (or resumes) the checkout
 for a `FOLLOW_UP` already in `CONFIRMATION`.
 
-- The amount is the clinic's current consultation fee; the client sends only
-  `method` (`GCASH` or `CARD`).
+- The amount is 50% of the clinic's current consultation fee; the client sends
+  only `method` (`GCASH` or `CARD`). The remaining balance is due at the
+  clinic.
 - A pending attempt for the same appointment is reused, so a retry does not
   create duplicate rows.
 - The payment is intentionally not linked to `APT_ID` until it is `PAID`.
@@ -215,6 +232,37 @@ for a `FOLLOW_UP` already in `CONFIRMATION`.
 
 ---
 
+# Check-In Balance
+
+When a receptionist checks a patient in, the API checks the appointment's
+payment position:
+
+- A `FULL` payment or a settled balance means `balance_due = 0`; check-in
+  proceeds normally.
+- An owner `DOWN_PAYMENT` leaves `balance_due = fee - down_payment`. The
+  receptionist must confirm the balance was collected and choose
+  `CASH`, `GCASH`, or `CARD`; otherwise check-in is rejected.
+- When the balance is recorded, a second `PAID` payment row is written with
+  `PAY_KIND = BALANCE`, `PAY_PROVIDER = CASH`, and the chosen
+  `PAY_METHOD`. `APT_ID` stays `NULL` because it is one-to-one; the row is
+  linked through `PAY_METADATA.appointment_id`.
+
+The check-in PATCH accepts `balance_confirmed` (bool) and `balance_method`.
+The balance row and the status transition are written in one transaction, so
+money is never recorded without the patient being checked in. Recording is
+idempotent: a second check-in returns the existing balance row rather than
+charging twice.
+
+`GET /api/appointments/{id}/` exposes the position as
+`payment.kind/fee_total/down_payment/balance_due/balance_paid`. The payment
+list and revenue reports include the separate `BALANCE` row, so clinic
+revenue reflects the full fee once the visit happens.
+
+When an appointment is cancelled, every `PAID` row for the visit (down/full
+and balance) is refunded in full.
+
+---
+
 # Owner Surface
 
 The owner app never sees clinic-wide data:
@@ -222,8 +270,8 @@ The owner app never sees clinic-wide data:
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /api/owner/clinics/` | Clinic list with `consultation_fee`, so the booking wizard can show the amount before checkout |
-| `POST /api/payments/checkout/` | Create the payment for a new booking (`GCASH`/`CARD` only, `screening_id` required) |
-| `POST /api/owner/appointments/{id}/checkout/` | Start or resume the payment for a scheduled follow-up |
+| `POST /api/payments/checkout/` | Create the 50% down payment for a new booking (`GCASH`/`CARD` only, `screening_id` required) |
+| `POST /api/owner/appointments/{id}/checkout/` | Start or resume the 50% down payment for a scheduled follow-up |
 | `GET /api/payments/{id}/` | Poll one payment until it settles |
 | `GET /api/owner/payments/` | Own receipts; `?status=PENDING` finds an abandoned checkout to resume, and `?appointment={id}` includes pending follow-up attempts |
 | `POST /api/payments/{id}/cancel/` | Discard an unpaid checkout |
@@ -234,11 +282,12 @@ Settlement, expiry, and refund also write an owner notification
 watching the screen is never a surprise.
 
 Refunds are ledger-only: `POST /api/owner/appointments/{id}/cancel/`
-automatically flips a linked `PAID` payment to `REFUNDED` when the appointment
-had been rescheduled by the clinic. `PATCH /api/appointments/{id}/` does the
-same when a receptionist cancels, regardless of reschedule. The payment keeps
-its `APT_ID` and original receipt; the refund fields and `REFUNDED` event record
-the reversal. No provider refund API is called, and staff have no manual refund
+automatically flips every `PAID` payment for the visit to `REFUNDED` when the
+appointment had been rescheduled by the clinic. `PATCH /api/appointments/{id}/`
+does the same when a receptionist cancels, regardless of reschedule. This
+includes both the owner's down/full payment and the balance recorded at
+check-in. Each payment keeps its original receipt; the refund fields and
+`REFUNDED` event record the reversal. No provider refund API is called, and staff have no manual refund
 endpoint.
 
 ---
@@ -363,3 +412,7 @@ Tunnel URLs change on restart, which invalidates sessions created before it.
 4. Only Clinic Admin and Receptionist can read the clinic's payment list.
 5. `CLS_CONSULTATION_FEE = 0` means no payment is required.
 6. Settlement and expiry notify the owner exactly once per transition.
+7. Owners pay 50% online; the balance is recorded only by staff at check-in.
+8. A `BALANCE` row never reuses `APT_ID`; it is linked through metadata.
+9. Check-in is rejected until the receptionist confirms and records the
+   remaining balance.

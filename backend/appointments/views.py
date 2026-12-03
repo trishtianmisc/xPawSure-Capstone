@@ -446,6 +446,10 @@ class AppointmentDetailView(APIView):
             )
 
         is_cancelling = new_status == AppointmentStatus.CANCELLED
+        balance_confirmed = request.data.get('balance_confirmed') in (
+            True, 'true', 'True', '1', 1,
+        )
+        balance_method = request.data.get('balance_method')
 
         # A receptionist cancelling while a vet request is open is acting on
         # that request: give the cancellation a neutral, owner-safe reason
@@ -467,6 +471,8 @@ class AppointmentDetailView(APIView):
                 refund_requires_reschedule=False,
                 refund_reason='Receptionist cancelled the appointment.',
                 ip_address=request.META.get('REMOTE_ADDR'),
+                balance_confirmed=balance_confirmed,
+                balance_method=balance_method,
             )
         except InvalidTransitionError as e:
             return Response(

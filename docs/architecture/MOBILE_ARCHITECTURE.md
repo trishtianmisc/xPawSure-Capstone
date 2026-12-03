@@ -184,7 +184,8 @@ charges no fee):
 3. Select a schedule (date strip plus the chosen veterinarian's free slots)
 4. Appointment details (summary plus optional reason; owner appointments are
    always `CONSULTATION` — there is no type picker)
-5. Payment (only when the clinic charges a consultation fee)
+5. Down payment (50% of the consultation fee, only when the clinic charges
+   one; the balance is due at the clinic)
 
 If the chosen clinic already has a live appointment (pending, confirmed,
 checked in, or in progress) for the same pet, the wizard shows a confirm
@@ -239,15 +240,17 @@ Owners may view upcoming appointments.
 The appointment details screen presents the record formally: a status banner
 with a per-status explanation, the schedule (date block, time, clinic,
 veterinarian, type), the patient, the visit reason, the linked skin scan
-(with a shortcut to its full screening log), and the consultation-fee payment
-receipt (amount, method, status, reference). When a `PAID` fee is refunded, the
-receipt shows the refund date, reason, and `RFD-` reference. Cancelling
-optionally captures an owner-stated reason, which the record then displays.
+(with a shortcut to its full screening log), and the down payment receipt
+(amount, consultation fee, remaining balance, method, status, reference). When
+a `PAID` payment is refunded, the receipt shows the refund date, reason, and
+`RFD-` reference. Cancelling optionally captures an owner-stated reason, which
+the record then displays.
 
 Owners may cancel appointments. Cancelling an appointment the clinic had
 rescheduled uses the normal cancellation endpoint; the backend automatically
-refunds a `PAID` consultation fee in the same transaction. The confirmation
-dialog warns about this before submission.
+refunds every `PAID` payment for the visit (down payment and any balance) in
+the same transaction. The confirmation dialog warns about this before
+submission.
 
 ### Consultation and screening history links
 
