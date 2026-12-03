@@ -933,10 +933,10 @@ linked):
 
 {
   "status": "PENDING | PAID | FAILED | EXPIRED | REFUNDED | VOID",
-  "amount": 200.0,
+  "amount": 250.0,
   "kind": "FULL | DOWN_PAYMENT | BALANCE",
   "fee_total": 500.0,
-  "down_payment": 200.0,
+  "down_payment": 250.0,
   "balance_due": 0.0,
   "balance_paid": true,
   "currency": "PHP",
@@ -950,7 +950,7 @@ linked):
 }
 
 `kind` is `FULL` for the staff/counter payment, `DOWN_PAYMENT` for the
-owner's 40% checkout, and `BALANCE` for the remaining 60% recorded at
+owner's 50% checkout, and `BALANCE` for the remaining 50% recorded at
 check-in. `fee_total`, `down_payment`, and `balance_due` describe the whole
 visit; `balance_paid` is true once a `PAID` balance row exists. `amount` is
 the amount of this particular row.
@@ -1036,7 +1036,7 @@ Request:
   "method": "GCASH | CARD"
 }
 
-The amount is always 40% of the clinic's consultation fee
+The amount is always 50% of the clinic's consultation fee
 (`kind = DOWN_PAYMENT`); the balance is collected at check-in. A pending
 attempt is reused, so tapping Pay twice does not create duplicate payments. A
 failed, expired, or void attempt stays as history and a new attempt is
@@ -1452,11 +1452,11 @@ Payment object:
   "owner_name": "Olivia Owner",
   "appointment_id": null,
   "pet_name": "Rex",
-  "amount": 200.0,
+  "amount": 250.0,
   "kind": "FULL | DOWN_PAYMENT | BALANCE",
   "fee_total": 500.0,
-  "down_payment": 200.0,
-  "balance_due": 300.0,
+  "down_payment": 250.0,
+  "balance_due": 250.0,
   "currency": "PHP",
   "method": "GCASH | CARD | CASH",
   "status": "PENDING | PAID | FAILED | EXPIRED | REFUNDED | VOID",
@@ -1482,7 +1482,7 @@ Requires authentication. Receptionist or owner — clinic admins get `403`
 Creates the payment for a booking. The slot must still be `AVAILABLE`; owners
 pay only for their own pets and must pass the `screening_id` their booking will
 use. The amount always comes from the clinic's consultation fee: owners are
-charged 40% (`kind = DOWN_PAYMENT`) and staff at the counter pay the full fee
+charged 50% (`kind = DOWN_PAYMENT`) and staff at the counter pay the full fee
 (`kind = FULL`).
 
 Allowed methods: staff `GCASH | CARD | CASH`, owners `GCASH | CARD` only.

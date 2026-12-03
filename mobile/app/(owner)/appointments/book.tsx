@@ -904,7 +904,7 @@ export default function BookAppointmentScreen() {
                   ? payment.status === 'PENDING'
                     ? 'Open checkout page'
                     : `Pay again (${formatMoney(payment.amount, payment.currency)})`
-                  : `Pay ${formatMoney(downPayment, 'PHP')} & book`}
+                  : 'Pay Down Payment(50%) &  Book'}
               </Text>
             )}
           </Pressable>

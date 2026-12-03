@@ -180,7 +180,7 @@ class CheckoutTests(PaymentTestBase):
         self.assertEqual(payment.own_id_id, self.owner.own_id)
         self.assertEqual(payment.pay_metadata['pet_id'], str(self.pet.pet_id))
 
-    def test_owner_checkout_charges_the_40_percent_down_payment(self):
+    def test_owner_checkout_charges_the_50_percent_down_payment(self):
         screening = self._create_screening()
 
         response = self._checkout(
@@ -189,18 +189,18 @@ class CheckoutTests(PaymentTestBase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
-        self.assertEqual(response.data['amount'], 200.0)
+        self.assertEqual(response.data['amount'], 250.0)
         self.assertEqual(response.data['kind'], PaymentKind.DOWN_PAYMENT)
         self.assertEqual(response.data['fee_total'], 500.0)
-        self.assertEqual(response.data['down_payment'], 200.0)
-        self.assertEqual(response.data['balance_due'], 300.0)
+        self.assertEqual(response.data['down_payment'], 250.0)
+        self.assertEqual(response.data['balance_due'], 250.0)
 
         payment = Payment.objects.get(pay_id=response.data['pay_id'])
-        self.assertEqual(payment.pay_amount, Decimal('200.00'))
+        self.assertEqual(payment.pay_amount, Decimal('250.00'))
         self.assertEqual(payment.pay_kind, PaymentKind.DOWN_PAYMENT)
         self.assertEqual(payment.pay_metadata['fee_total'], '500.00')
-        self.assertEqual(payment.pay_metadata['down_payment'], '200.00')
-        self.assertEqual(payment.pay_metadata['balance_due'], '300.00')
+        self.assertEqual(payment.pay_metadata['down_payment'], '250.00')
+        self.assertEqual(payment.pay_metadata['balance_due'], '250.00')
 
     @override_settings(PAYMENT_MODE='paymongo', PAYMONGO_SECRET_KEY='')
     def test_unconfigured_gateway_returns_503_without_creating_a_payment(self):
@@ -685,7 +685,7 @@ class DownPaymentCheckInTests(OwnerBookingGateTests):
             pay_kind=PaymentKind.BALANCE,
             pay_metadata__appointment_id=str(appointment.apt_id),
         )
-        self.assertEqual(balance.pay_amount, Decimal('300.00'))
+        self.assertEqual(balance.pay_amount, Decimal('250.00'))
         self.assertEqual(balance.pay_status, PaymentStatus.PAID)
         self.assertEqual(balance.pay_method, PaymentMethod.GCASH)
         self.assertEqual(balance.pay_provider, PaymentProvider.CASH)
@@ -694,7 +694,7 @@ class DownPaymentCheckInTests(OwnerBookingGateTests):
         payment_block = response.data['payment']
         self.assertEqual(payment_block['kind'], PaymentKind.DOWN_PAYMENT)
         self.assertEqual(payment_block['fee_total'], 500.0)
-        self.assertEqual(payment_block['down_payment'], 200.0)
+        self.assertEqual(payment_block['down_payment'], 250.0)
         self.assertEqual(payment_block['balance_due'], 0.0)
         self.assertTrue(payment_block['balance_paid'])
         self.assertEqual(payment_block['reference_no'], down_payment.pay_reference)

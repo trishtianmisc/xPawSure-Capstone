@@ -184,7 +184,7 @@ charges no fee):
 3. Select a schedule (date strip plus the chosen veterinarian's free slots)
 4. Appointment details (summary plus optional reason; owner appointments are
    always `CONSULTATION` — there is no type picker)
-5. Down payment (40% of the consultation fee, only when the clinic charges
+5. Down payment (50% of the consultation fee, only when the clinic charges
    one; the balance is due at the clinic)
 
 If the chosen clinic already has a live appointment (pending, confirmed,

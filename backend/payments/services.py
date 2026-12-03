@@ -59,9 +59,9 @@ class PaymentError(Exception):
 
 class PaymentService:
 
-    # Owners pay a 40% down payment online; the balance is collected at the
+    # Owners pay a 50% down payment online; the balance is collected at the
     # clinic when the receptionist checks the patient in.
-    DOWN_PAYMENT_RATE = Decimal('0.40')
+    DOWN_PAYMENT_RATE = Decimal('0.50')
 
     # Cash is only recorded by clinic staff at the counter; owners pay online.
     STAFF_METHODS = (PaymentMethod.GCASH, PaymentMethod.CARD, PaymentMethod.CASH)
@@ -90,7 +90,7 @@ class PaymentService:
 
     @classmethod
     def down_payment_amount(cls, fee) -> Decimal:
-        """40% of the fee, rounded to centavos (₱500 → ₱200)."""
+        """50% of the fee, rounded to centavos (₱500 → ₱250)."""
         return (
             (Decimal(fee or 0) * cls.DOWN_PAYMENT_RATE)
             .quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
@@ -798,7 +798,7 @@ class PaymentService:
     def record_balance(
         cls, *, appointment, method, actor_user_id=None, ip_address=None,
     ):
-        """Record the 60% balance a receptionist collects at check-in.
+        """Record the 50% balance a receptionist collects at check-in.
 
         The money is already in hand, so the row is PAID immediately. It stays
         unlinked from ``APT_ID`` (one-to-one) and is associated with the

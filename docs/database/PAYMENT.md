@@ -15,8 +15,8 @@
 
 The Payment module collects the clinic's consultation fee.
 
-Owners pay a **40% down payment** online when booking or confirming a
-follow-up. The remaining 60% is collected by the receptionist at check-in and
+Owners pay a **50% down payment** online when booking or confirming a
+follow-up. The remaining 50% is collected by the receptionist at check-in and
 recorded as a separate `BALANCE` payment. Counter (staff) payments remain a
 single `FULL` payment.
 
@@ -127,8 +127,8 @@ PAY_STATUS
 PAY_KIND
 
 - `FULL` - staff/counter payment covering the whole consultation fee
-- `DOWN_PAYMENT` - owner online payment covering 40% of the fee
-- `BALANCE` - remaining 60% recorded by reception at check-in
+- `DOWN_PAYMENT` - owner online payment covering 50% of the fee
+- `BALANCE` - remaining 50% recorded by reception at check-in
 
 PAY_METHOD
 
@@ -189,7 +189,7 @@ Both booking endpoints accept an optional `pay_id`:
 When the clinic fee is `0`, `pay_id` is ignored. When it is greater than `0`
 the payment must be `PAID`, belong to the same clinic and owner, and not be
 attached yet. A `FULL` payment must cover the whole fee; a `DOWN_PAYMENT`
-must cover at least the current 40% down payment. Owner bookings therefore
+must cover at least the current 50% down payment. Owner bookings therefore
 pass the gate with the down payment, and the balance is collected later at
 check-in. Otherwise the request fails with:
 
@@ -212,7 +212,7 @@ failed booking never consumes the payment.
 `POST /api/owner/appointments/{id}/checkout/` starts (or resumes) the checkout
 for a `FOLLOW_UP` already in `CONFIRMATION`.
 
-- The amount is 40% of the clinic's current consultation fee; the client sends
+- The amount is 50% of the clinic's current consultation fee; the client sends
   only `method` (`GCASH` or `CARD`). The remaining balance is due at the
   clinic.
 - A pending attempt for the same appointment is reused, so a retry does not
@@ -270,8 +270,8 @@ The owner app never sees clinic-wide data:
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /api/owner/clinics/` | Clinic list with `consultation_fee`, so the booking wizard can show the amount before checkout |
-| `POST /api/payments/checkout/` | Create the 40% down payment for a new booking (`GCASH`/`CARD` only, `screening_id` required) |
-| `POST /api/owner/appointments/{id}/checkout/` | Start or resume the 40% down payment for a scheduled follow-up |
+| `POST /api/payments/checkout/` | Create the 50% down payment for a new booking (`GCASH`/`CARD` only, `screening_id` required) |
+| `POST /api/owner/appointments/{id}/checkout/` | Start or resume the 50% down payment for a scheduled follow-up |
 | `GET /api/payments/{id}/` | Poll one payment until it settles |
 | `GET /api/owner/payments/` | Own receipts; `?status=PENDING` finds an abandoned checkout to resume, and `?appointment={id}` includes pending follow-up attempts |
 | `POST /api/payments/{id}/cancel/` | Discard an unpaid checkout |
@@ -412,7 +412,7 @@ Tunnel URLs change on restart, which invalidates sessions created before it.
 4. Only Clinic Admin and Receptionist can read the clinic's payment list.
 5. `CLS_CONSULTATION_FEE = 0` means no payment is required.
 6. Settlement and expiry notify the owner exactly once per transition.
-7. Owners pay 40% online; the balance is recorded only by staff at check-in.
+7. Owners pay 50% online; the balance is recorded only by staff at check-in.
 8. A `BALANCE` row never reuses `APT_ID`; it is linked through metadata.
 9. Check-in is rejected until the receptionist confirms and records the
    remaining balance.

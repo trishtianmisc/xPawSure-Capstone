@@ -67,7 +67,7 @@ export function FollowUpPaymentCard({
         ? 'Your previous payment was refunded. Pay again to keep this follow-up.'
         : active?.status === 'EXPIRED' || active?.status === 'VOID'
           ? 'Your previous checkout is no longer active. Start a new payment to keep this slot.'
-          : 'Your follow-up slot is reserved. Pay the 40% down payment to confirm it; the balance is due at the clinic.'
+          : 'Your follow-up slot is reserved. Pay the 50% down payment to confirm it; the balance is due at the clinic.'
   const payLabel =
     active && !isPending && !isPaid
       ? `Pay again (${formatMoney(amount, currency)})`

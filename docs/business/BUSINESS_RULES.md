@@ -238,7 +238,7 @@ Owners may:
   due dates, and whether a record was owner-reported or veterinarian-entered;
   batch, dose, route, and notes remain private
 - View AI screening history
-- Pay the clinic's 40% down payment and then book an appointment
+- Pay the clinic's 50% down payment and then book an appointment
 
 Owners cannot:
 
@@ -249,7 +249,7 @@ Owners cannot:
 - Access other owners' data
 - Register a clinic
 - Record cash payments (cash is settled at the clinic counter)
-- Book an appointment without paying the 40% down payment when the clinic
+- Book an appointment without paying the 50% down payment when the clinic
   charges a consultation fee
 
 ---
@@ -359,9 +359,9 @@ Payment comes before the appointment when the clinic charges a consultation fee.
   (`CLINIC_SETTINGS.CLS_CONSULTATION_FEE`).
 - A fee of `0` means no payment is required and booking works unchanged.
 - When the fee is greater than `0`, an owner appointment cannot be booked
-  without a `PAID` down payment covering at least 40% of the fee. Staff
+  without a `PAID` down payment covering at least 50% of the fee. Staff
   counter bookings are paid in full.
-- Owners pay a 40% down payment online. The remaining 60% is due at the clinic
+- Owners pay a 50% down payment online. The remaining 50% is due at the clinic
   and is recorded by the receptionist when the patient checks in; check-in is
   blocked until the receptionist confirms and records it.
 - The balance is recorded as a separate `PAID` `BALANCE` payment linked to the
@@ -433,7 +433,7 @@ the assigned veterinarian. This books the slot.
 
 - If the clinic's consultation fee is greater than `0`, the appointment moves
   to `CONFIRMATION` (displayed as `AWAITING PAYMENT`) and the owner receives a
-  payment prompt in the app. Only a successful 40% down payment moves it to
+  payment prompt in the app. Only a successful 50% down payment moves it to
   `CONFIRMED`; a generic status update cannot perform that transition. The
   remaining balance is due at the clinic.
 - If the consultation fee is `0`, the appointment is confirmed immediately and

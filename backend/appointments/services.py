@@ -1070,7 +1070,7 @@ class AppointmentService:
                     'Cannot check in before the appointment date.',
                 )
 
-            # Owners pay 40% online; the remaining balance is collected at the
+            # Owners pay 50% online; the remaining balance is collected at the
             # counter. A check-in is only valid once the receptionist confirms
             # that money and records how it was paid.
             from payments.services import PaymentError, PaymentService

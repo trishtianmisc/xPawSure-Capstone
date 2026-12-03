@@ -11,7 +11,7 @@ import type { Payment } from '../types'
 export function pickAppointmentPayment(
   payments: readonly Payment[],
 ): Payment | null {
-  // BALANCE rows are the 60% collected at check-in; receipts and payment
+  // BALANCE rows are the 50% collected at check-in; receipts and payment
   // actions always describe the linked down/full fee payment instead.
   const fees = payments.filter((payment) => payment.kind !== 'BALANCE')
 
