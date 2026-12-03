@@ -455,7 +455,9 @@ Anthropic configuration is environment-only:
 - `ANTHROPIC_MAX_TOKENS`
 
 The API key and image bytes are never logged. If the key is absent, the review
-status is `NOT_CONFIGURED`; the classifier is not run and the owner sees a
+status is `NOT_CONFIGURED`; if Anthropic rejects a key that is present
+(HTTP 401/403), the status is `PROVIDER_ERROR` with a detail that names the
+rejected-key cause. Either way the classifier is not run and the owner sees a
 retry/error message. A failed or non-eligible review token cannot be saved.
 
 ---

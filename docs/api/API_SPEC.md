@@ -2367,12 +2367,14 @@ and the final create endpoint rejects the token.
 Status values:
 
 - `OK`
-- `NOT_CONFIGURED` (missing `ANTHROPIC_API_KEY`)
+- `NOT_CONFIGURED` (missing `ANTHROPIC_API_KEY` — the key was never set on the server)
 - `TIMEOUT`
 - `RATE_LIMITED`
 - `QUOTA_EXHAUSTED`
 - `MALFORMED_RESPONSE`
-- `PROVIDER_ERROR`
+- `PROVIDER_ERROR` (Anthropic unavailable/transport failure, or the configured
+  key was rejected with HTTP 401/403 — in that case `detail` explicitly says
+  the server's API key was rejected, never that review is "not configured")
 
 A failed review still returns a signed token, but the final create endpoint
 rejects it. The mobile app shows a retry/error message and does not run the

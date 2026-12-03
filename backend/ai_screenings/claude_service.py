@@ -94,6 +94,13 @@ STATUS_MESSAGES = {
     ),
 }
 
+# Shown when a key exists but Anthropic rejects it (HTTP 401/403). Keeps the
+# missing-key NOT_CONFIGURED message reserved for a genuinely absent key.
+API_KEY_REJECTED_DETAIL = (
+    "The image review service rejected the server's API key. Screening is "
+    'unavailable until an administrator updates the server configuration.'
+)
+
 SYSTEM_PROMPT = (
     'You are a veterinary image-triage assistant supporting pet owners. '
     'You are not a veterinarian. Your first task is to decide whether the '
@@ -296,9 +303,12 @@ class ClaudeVisionOutcome:
     latency_ms: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    detail_override: str | None = None
 
     @property
     def detail(self) -> str:
+        if self.detail_override:
+            return self.detail_override
         return STATUS_MESSAGES.get(self.status, STATUS_MESSAGES[ClaudeAnalysisStatus.PROVIDER_ERROR])
 
     def as_response(self) -> dict:
@@ -496,7 +506,9 @@ def _usage_value(usage: dict, key: str) -> int | None:
 
 def _provider_error_status(response) -> str:
     if response.status_code in (401, 403):
-        return ClaudeAnalysisStatus.NOT_CONFIGURED
+        # The key is configured but Anthropic rejected it — that is a
+        # provider/credentials failure, NOT a missing-key NOT_CONFIGURED.
+        return ClaudeAnalysisStatus.PROVIDER_ERROR
     if response.status_code in (408, 504):
         return ClaudeAnalysisStatus.TIMEOUT
     if response.status_code == 529:
@@ -600,7 +612,13 @@ class ClaudeVisionService:
                 status, response.status_code, model,
                 int((time.monotonic() - started) * 1000),
             )
-            return cls._outcome(status, model, started)
+            detail_override = (
+                API_KEY_REJECTED_DETAIL
+                if response.status_code in (401, 403) else None
+            )
+            return cls._outcome(
+                status, model, started, detail_override=detail_override,
+            )
 
         try:
             body = response.json()

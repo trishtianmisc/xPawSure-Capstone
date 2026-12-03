@@ -201,11 +201,18 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
             ClaudeAnalysisStatus.PROVIDER_ERROR,
         )
 
-        mock_post.return_value = FakeResponse(401, {})
-        self.assertEqual(
-            ClaudeVisionService.analyze(self.image).status,
-            ClaudeAnalysisStatus.NOT_CONFIGURED,
-        )
+        # A key that exists but Anthropic rejects is a provider/credentials
+        # failure with an explicit message — never NOT_CONFIGURED.
+        for http_status in (401, 403):
+            with self.subTest(http_status=http_status):
+                mock_post.return_value = FakeResponse(http_status, {})
+                outcome = ClaudeVisionService.analyze(self.image)
+                self.assertEqual(outcome.status, ClaudeAnalysisStatus.PROVIDER_ERROR)
+                self.assertIn("rejected the server's API key", outcome.detail)
+                self.assertNotIn('not configured', outcome.detail.lower())
+                self.assertEqual(
+                    outcome.as_response()['detail'], outcome.detail,
+                )
 
         mock_post.return_value = FakeResponse(529, {})
         self.assertEqual(
