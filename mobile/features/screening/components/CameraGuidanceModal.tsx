@@ -101,7 +101,10 @@ export function CameraGuidanceModal({
         </View>
 
         {/* Guidance banner — updates as the sampled frames change. */}
-        <View style={[styles.banner, { borderColor: message.color }]}>
+        <View
+          style={[styles.banner, { borderColor: message.color }]}
+          accessibilityLiveRegion="polite"
+        >
           <View style={[styles.bannerIcon, { backgroundColor: message.color }]}>
             <MaterialCommunityIcons color="#FFFFFF" name={message.icon as IconName} size={15} />
           </View>
@@ -222,6 +225,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    minHeight: 48,
     paddingVertical: 10,
     paddingHorizontal: 12,
     borderRadius: 12,

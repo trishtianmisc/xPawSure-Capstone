@@ -54,6 +54,9 @@ def tool_input(**overrides):
         'screening_eligibility': 'ELIGIBLE',
         'dog_present': True,
         'skin_area_visible': True,
+        'subject_scale': 'CLOSE_UP',
+        'lesion_visibility': 'CLEAR',
+        'abnormality_visible': True,
         'visible_features': ['Red patches', 'Thinning hair around the muzzle'],
         'image_quality': {
             'adequate': True,
@@ -294,6 +297,9 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
                     },
                     comparison_label=label,
                     unclear=unclear,
+                    abnormality_visible=(
+                        False if suitability == 'NO_VISIBLE_LESIONS' else True
+                    ),
                 ))
                 self.assertEqual(normalized['image_suitability'], suitability)
                 self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
@@ -327,6 +333,75 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
         self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
         self.assertIn('too far away', normalized['screening_message'])
 
+    def test_suitable_without_visible_abnormality_is_downgraded(self):
+        # Normal-looking skin can never stay SUITABLE, even when Claude
+        # claimed SUITABLE and ELIGIBLE.
+        normalized = _normalize_result(tool_input(abnormality_visible=False))
+        self.assertEqual(normalized['image_suitability'], 'NO_VISIBLE_LESIONS')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertFalse(normalized['abnormality_visible'])
+        self.assertIn('skin appears healthy', normalized['screening_message'])
+
+    def test_suitable_with_far_away_subject_is_downgraded(self):
+        normalized = _normalize_result(tool_input(subject_scale='FAR_AWAY'))
+        self.assertEqual(normalized['image_suitability'], 'SKIN_NOT_VISIBLE')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertEqual(normalized['subject_scale'], 'FAR_AWAY')
+        self.assertIn('too far away', normalized['screening_message'])
+
+    def test_no_visible_lesions_with_far_away_subject_is_downgraded(self):
+        normalized = _normalize_result(tool_input(
+            image_suitability='NO_VISIBLE_LESIONS',
+            screening_eligibility='NOT_ELIGIBLE',
+            abnormality_visible=False,
+            comparison_label='UNCLEAR',
+            unclear=True,
+            subject_scale='FAR_AWAY',
+        ))
+        self.assertEqual(normalized['image_suitability'], 'SKIN_NOT_VISIBLE')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertEqual(normalized['subject_scale'], 'FAR_AWAY')
+
+    def test_suitable_with_none_or_subtle_lesion_is_downgraded(self):
+        for visibility in ('NONE', 'SUBTLE'):
+            with self.subTest(visibility=visibility):
+                normalized = _normalize_result(
+                    tool_input(lesion_visibility=visibility),
+                )
+                self.assertEqual(
+                    normalized['image_suitability'], 'NO_VISIBLE_LESIONS',
+                )
+                self.assertEqual(
+                    normalized['screening_eligibility'], 'NOT_ELIGIBLE',
+                )
+                self.assertEqual(
+                    normalized['lesion_visibility'], visibility,
+                )
+
+    def test_missing_lesion_visibility_fails_closed(self):
+        data = tool_input()
+        del data['lesion_visibility']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_enum_lesion_visibility_fails_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(lesion_visibility='MAYBE'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(lesion_visibility=None))
+
+    def test_missing_subject_scale_fails_closed(self):
+        data = tool_input()
+        del data['subject_scale']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_enum_subject_scale_fails_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(subject_scale='TOO_CLOSE'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(subject_scale=None))
+
     def test_missing_dog_fact_fails_closed(self):
         data = tool_input()
         del data['dog_present']
@@ -345,11 +420,53 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
         with self.assertRaises(MalformedClaudeResponse):
             _normalize_result(tool_input(skin_area_visible=None))
 
+    def test_missing_abnormality_fact_fails_closed(self):
+        data = tool_input()
+        del data['abnormality_visible']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_boolean_abnormality_fact_fails_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(abnormality_visible='false'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(abnormality_visible=1))
+
     @override_settings(ANTHROPIC_API_KEY='test-key')
     @patch('ai_screenings.claude_service.requests.post')
     def test_analyze_with_missing_facts_returns_malformed(self, mock_post):
         data = tool_input()
         del data['dog_present']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_abnormality_fact_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['abnormality_visible']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_subject_scale_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['subject_scale']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_lesion_visibility_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['lesion_visibility']
         mock_post.return_value = FakeAnthropicResponse(tool_data=data)
         outcome_value = ClaudeVisionService.analyze(self.image)
         self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
@@ -379,9 +496,23 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
         required = FINDINGS_TOOL['input_schema']['required']
         self.assertIn('dog_present', required)
         self.assertIn('skin_area_visible', required)
+        self.assertIn('subject_scale', required)
+        self.assertIn('lesion_visibility', required)
+        self.assertIn('abnormality_visible', required)
         properties = FINDINGS_TOOL['input_schema']['properties']
         self.assertEqual(properties['dog_present']['type'], 'boolean')
         self.assertEqual(properties['skin_area_visible']['type'], 'boolean')
+        self.assertEqual(properties['abnormality_visible']['type'], 'boolean')
+        self.assertEqual(properties['subject_scale']['type'], 'string')
+        self.assertEqual(
+            properties['subject_scale']['enum'],
+            ['CLOSE_UP', 'MID_RANGE', 'FAR_AWAY'],
+        )
+        self.assertEqual(properties['lesion_visibility']['type'], 'string')
+        self.assertEqual(
+            properties['lesion_visibility']['enum'],
+            ['NONE', 'SUBTLE', 'CLEAR'],
+        )
         self.assertIn(
             'SKIN_NOT_VISIBLE', properties['image_suitability']['enum'],
         )
@@ -402,6 +533,21 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
             'lighting, focus',
             'dog_present',
             'skin_area_visible',
+            'subject_scale',
+            'lesion_visibility',
+            'FAR_AWAY',
+            'NONE',
+            'SUBTLE',
+            'CLEAR',
+            'pinpoint red or brown dot',
+            'nipple or areola',
+            'yellowish or greenish fur staining',
+            'diffuse pink',
+            'obvious at a glance',
+            'whole uploaded frame',
+            'abnormality_visible',
+            'healthy-looking',
+            'NO_VISIBLE_LESIONS',
             'NOT_DOG_SKIN',
             'SKIN_NOT_VISIBLE',
             'POOR_QUALITY',
@@ -438,6 +584,9 @@ class ClaudeTokenTests(OwnerScreeningBase):
         self.assertEqual(
             payload['result']['condition_assessment']['closest_match'], 'MANGE',
         )
+        self.assertTrue(payload['result']['abnormality_visible'])
+        self.assertEqual(payload['result']['subject_scale'], 'CLOSE_UP')
+        self.assertEqual(payload['result']['lesion_visibility'], 'CLEAR')
         self.assertIsNotNone(payload['analyzed_at'].tzinfo)
 
     def test_wrong_user_or_image_is_rejected(self):
@@ -619,6 +768,9 @@ class OwnerVisionAnalysisEndpointTests(OwnerScreeningBase):
         self.assertEqual(response.data['status'], ClaudeAnalysisStatus.OK)
         self.assertEqual(response.data['result']['image_suitability'], 'SUITABLE')
         self.assertEqual(response.data['result']['screening_eligibility'], 'ELIGIBLE')
+        self.assertTrue(response.data['result']['abnormality_visible'])
+        self.assertEqual(response.data['result']['subject_scale'], 'CLOSE_UP')
+        self.assertEqual(response.data['result']['lesion_visibility'], 'CLEAR')
         self.assertIn('screening_message', response.data['result'])
         self.assertEqual(
             response.data['result']['condition_assessment']['closest_match'],
@@ -898,6 +1050,9 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
                     },
                     comparison_label=label,
                     unclear=unclear,
+                    abnormality_visible=(
+                        False if suitability == 'NO_VISIBLE_LESIONS' else True
+                    ),
                 ))
                 token = self._token_for(
                     image_content,
@@ -920,6 +1075,94 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertIn('not approved', response.data['detail'])
 
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_suitable_token_without_visible_abnormality_cannot_be_saved(self):
+        image_content = image_bytes()
+        base = _normalize_result(tool_input())
+
+        false_result = dict(base)
+        false_result['abnormality_visible'] = False
+        missing_result = dict(base)
+        del missing_result['abnormality_visible']
+
+        for label, result in (('false', false_result), ('missing', missing_result)):
+            with self.subTest(fact=label):
+                token = self._token_for(
+                    image_content,
+                    outcome_value=outcome(result=result),
+                )
+                response = self.client.post(
+                    '/api/owner/screenings/',
+                    data={
+                        'pet_id': str(self.pet.pet_id),
+                        'source': 'DEVICE',
+                        'prediction': 'MANGE',
+                        'confidence': '85.0',
+                        'model_version': 'test-1.0.0',
+                        'claude_token': token,
+                        'image': upload_from_bytes(image_content),
+                    },
+                    format='multipart',
+                    **self._auth(OWNER_EMAIL),
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('not approved', response.data['detail'])
+
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_suitable_token_with_far_away_subject_cannot_be_saved(self):
+        image_content = image_bytes()
+        base = _normalize_result(tool_input())
+        far_result = dict(base)
+        far_result['subject_scale'] = 'FAR_AWAY'
+        token = self._token_for(
+            image_content,
+            outcome_value=outcome(result=far_result),
+        )
+        response = self.client.post(
+            '/api/owner/screenings/',
+            data={
+                'pet_id': str(self.pet.pet_id),
+                'source': 'DEVICE',
+                'prediction': 'MANGE',
+                'confidence': '85.0',
+                'model_version': 'test-1.0.0',
+                'claude_token': token,
+                'image': upload_from_bytes(image_content),
+            },
+            format='multipart',
+            **self._auth(OWNER_EMAIL),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('not approved', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_suitable_token_with_subtle_lesion_cannot_be_saved(self):
+        image_content = image_bytes()
+        base = _normalize_result(tool_input())
+        subtle_result = dict(base)
+        subtle_result['lesion_visibility'] = 'SUBTLE'
+        token = self._token_for(
+            image_content,
+            outcome_value=outcome(result=subtle_result),
+        )
+        response = self.client.post(
+            '/api/owner/screenings/',
+            data={
+                'pet_id': str(self.pet.pet_id),
+                'source': 'DEVICE',
+                'prediction': 'MANGE',
+                'confidence': '85.0',
+                'model_version': 'test-1.0.0',
+                'claude_token': token,
+                'image': upload_from_bytes(image_content),
+            },
+            format='multipart',
+            **self._auth(OWNER_EMAIL),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('not approved', response.data['detail'])
         self.assertEqual(AiScreening.objects.count(), 0)
 
     def test_token_without_image_is_rejected(self):

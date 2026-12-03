@@ -33,6 +33,25 @@ IMAGE_SUITABILITY_STATUSES = (
 )
 SCREENING_ELIGIBILITY_STATUSES = ('ELIGIBLE', 'NOT_ELIGIBLE')
 
+SUBJECT_SCALE_CLOSE_UP = 'CLOSE_UP'
+SUBJECT_SCALE_MID_RANGE = 'MID_RANGE'
+SUBJECT_SCALE_FAR_AWAY = 'FAR_AWAY'
+SUBJECT_SCALE_VALUES = (
+    SUBJECT_SCALE_CLOSE_UP,
+    SUBJECT_SCALE_MID_RANGE,
+    SUBJECT_SCALE_FAR_AWAY,
+)
+SUBJECT_SCALE_APPROVED = (SUBJECT_SCALE_CLOSE_UP, SUBJECT_SCALE_MID_RANGE)
+
+LESION_VISIBILITY_NONE = 'NONE'
+LESION_VISIBILITY_SUBTLE = 'SUBTLE'
+LESION_VISIBILITY_CLEAR = 'CLEAR'
+LESION_VISIBILITY_VALUES = (
+    LESION_VISIBILITY_NONE,
+    LESION_VISIBILITY_SUBTLE,
+    LESION_VISIBILITY_CLEAR,
+)
+
 IMAGE_SUITABILITY_SUITABLE = 'SUITABLE'
 SCREENING_ELIGIBILITY_ELIGIBLE = 'ELIGIBLE'
 SCREENING_ELIGIBILITY_NOT_ELIGIBLE = 'NOT_ELIGIBLE'
@@ -110,13 +129,45 @@ SYSTEM_PROMPT = (
     'of rooms, floors, furniture, people, objects, scenery, or any other '
     'non-dog subject are never suitable; (2) the dog\u2019s skin, fur, or '
     'affected body area must be sufficiently visible and close enough to '
-    'evaluate - a dog that is too far away, too small in the frame, or whose '
-    'affected area cannot be seen is not suitable; (3) the lighting, focus, '
-    'and resolution must be adequate to assess that area; (4) only after all '
-    'three checks pass may you decide whether the visible pattern could be '
-    'one of the supported canine skin conditions. Set dog_present and '
-    'skin_area_visible honestly from what is visibly supported by the '
-    'photograph. Do not diagnose or confirm a '
+    'evaluate - judge the whole uploaded frame, including any border or '
+    'background, and set subject_scale to CLOSE_UP, MID_RANGE, or FAR_AWAY. '
+    'A dog that is too far away, occupies a small fraction of the frame, is '
+    'surrounded by a large border or background, or whose affected area '
+    'cannot be seen is FAR_AWAY and is not suitable; (3) the lighting, focus, '
+    'and resolution must be adequate to assess that area; (4) a clearly '
+    'demarcated lesion must be present before a photo can be SUITABLE - '
+    'if the skin appears normal or healthy, the photo is never SUITABLE '
+    '(use NO_VISIBLE_LESIONS when the skin is clearly visible and the image '
+    'quality is adequate); (5) only after all four checks pass may you '
+    'decide whether the visible pattern could be one of the supported '
+    'canine skin conditions. Set dog_present, skin_area_visible, '
+    'subject_scale, abnormality_visible, and lesion_visibility honestly from '
+    'what is visibly supported by the photograph. Set subject_scale to '
+    'CLOSE_UP when the '
+    'affected skin area fills most of the frame, MID_RANGE when the dog and '
+    'affected area are clearly visible at a reasonable distance, and '
+    'FAR_AWAY when the dog or affected area is small in the overall frame or '
+    'too distant for reliable fine-detail assessment. FAR_AWAY can never be '
+    'SUITABLE: use SKIN_NOT_VISIBLE and NOT_ELIGIBLE. Set '
+    'abnormality_visible true only when a visible, clearly demarcated '
+    'abnormality (spreading erythema or rash, scaling, crusting, hair loss, '
+    'pustules, swelling, ulceration, or an open wound or lesion) is present; '
+    'normal or healthy-looking skin is false. Be conservative: normal '
+    'ventral skin often looks pink through thin white or light fur. Diffuse '
+    'pinkness, nipples and areolae (including a circular or oval raised pink, '
+    'tan, or brown structure and its surrounding ring), skin folds, pigment '
+    'spots, grooming marks, shadows, a pinpoint red or brown dot, flea dirt, '
+    'a small nick, one tiny scab, yellowish or greenish fur staining, or '
+    'saliva staining are NONE. Two or more scattered pinpoints without '
+    'surrounding change are still NONE. Set SUBTLE for possible mild redness '
+    'or one small nonspecific mark without a clear lesion pattern. Set CLEAR '
+    'only when a distinct, clearly demarcated lesion is obvious at a glance '
+    'and has surrounding change, such as a patch of erythema with scaling or '
+    'crusting, a raised plaque, a pustule, an ulcer, or an area of hair '
+    'loss. Do not call a nipple or areola, fur staining, scattered pinpoints, '
+    'diffuse discoloration, or mild pinkness CLEAR. SUITABLE requires CLEAR; '
+    'NONE and SUBTLE can never be '
+    'SUITABLE. Do not diagnose or confirm a '
     'disease, do not state a definitive condition, and do not provide '
     'confidence percentages, numeric probabilities, or certainty claims. '
     'Describe only features that are visibly supported by the photograph. Do '
@@ -138,14 +189,45 @@ USER_PROMPT = (
     'body area is sufficiently visible and close enough to evaluate; set it '
     'false when the dog is too far away, too small in the frame, or the '
     'affected area cannot be seen. When skin_area_visible is false, use '
-    'SKIN_NOT_VISIBLE. Then check image quality: use POOR_QUALITY for '
-    'blurry or poorly lit photos. Choose SUITABLE and ELIGIBLE only when a '
-    'dog with a sufficiently visible skin or fur area is shown clearly '
-    'enough that the visible pattern could be one of the supported canine '
-    'skin conditions. Use NO_VISIBLE_LESIONS only when canine skin is '
-    'clearly visible and appears normal, with no wound, cut, injury, or '
-    'visible lesion. A wound, cut, or injury is not healthy skin and must '
-    'use WOUND_OR_INJURY. Use UNCERTAIN when the image cannot be '
+    'SKIN_NOT_VISIBLE. Set subject_scale from the whole uploaded frame, '
+    'including any border or background: CLOSE_UP when the affected skin '
+    'area fills most of the frame, MID_RANGE when the dog and affected area '
+    'are clearly visible at a reasonable distance, and FAR_AWAY when the dog '
+    'or affected area is small in the overall frame or too distant for '
+    'reliable fine-detail assessment. FAR_AWAY can never be SUITABLE: use '
+    'SKIN_NOT_VISIBLE and NOT_ELIGIBLE. Set abnormality_visible: true only '
+    'when a visible, clearly demarcated abnormality (spreading erythema or '
+    'rash, scaling, crusting, hair loss, pustules, swelling, ulceration, or '
+    'an open wound or lesion) is present in the photographed skin or fur; '
+    'set it false when the skin appears normal or healthy. Set '
+    'lesion_visibility: NONE when the skin is normal, including diffuse pink '
+    'skin under thin white or light fur, nipples and areolae (including a '
+    'circular or oval raised pink, tan, or brown structure and its '
+    'surrounding ring), skin folds, normal pigment spots, grooming marks, '
+    'shadows, a pinpoint red or brown dot, flea dirt, a small nick, one tiny '
+    'scab, yellowish or greenish fur staining, or saliva staining; two or '
+    'more scattered pinpoints without surrounding change are still NONE. Set '
+    'SUBTLE for possible mild redness or one small nonspecific mark without '
+    'a clear lesion pattern. Set CLEAR only when a distinct, clearly '
+    'demarcated lesion is obvious at a glance and has surrounding change, '
+    'such as a patch of erythema with scaling or crusting, a raised plaque, '
+    'a pustule, an ulcer, or an area of hair loss; do not call a nipple or '
+    'areola, fur staining, scattered pinpoints, diffuse discoloration, or '
+    'mild pinkness CLEAR. SUITABLE requires CLEAR; NONE and SUBTLE can never '
+    'be SUITABLE. When '
+    'abnormality_visible is false, the image can never be SUITABLE; if the '
+    'skin is otherwise clearly visible and of adequate quality, use '
+    'NO_VISIBLE_LESIONS. Then check image quality: '
+    'use POOR_QUALITY for blurry or poorly lit photos. Choose SUITABLE and '
+    'ELIGIBLE only when a dog with a sufficiently visible skin or fur area '
+    'is shown clearly enough, subject_scale is not FAR_AWAY, '
+    'lesion_visibility is CLEAR, a visible '
+    'abnormality is present, and the '
+    'visible pattern could be one of the supported canine skin conditions. '
+    'Use NO_VISIBLE_LESIONS only when canine skin is clearly visible, '
+    'appears normal, and abnormality_visible is false, with no wound, cut, '
+    'injury, or visible lesion. A wound, cut, or injury is not healthy skin '
+    'and must use WOUND_OR_INJURY. Use UNCERTAIN when the image cannot be '
     'confidently assessed. All non-SUITABLE '
     'choices must be NOT_ELIGIBLE. For non-eligible photos, set '
     'comparison_label to UNCLEAR, except use OTHER for a wound or injury, and '
@@ -179,6 +261,9 @@ FINDINGS_TOOL = {
             'screening_eligibility',
             'dog_present',
             'skin_area_visible',
+            'subject_scale',
+            'lesion_visibility',
+            'abnormality_visible',
             'visible_features',
             'image_quality',
             'comparison_label',
@@ -194,8 +279,11 @@ FINDINGS_TOOL = {
                 'description': (
                     'Whether the photo is suitable for canine skin disease '
                     'screening. Use SUITABLE only when a dog with a sufficiently '
-                    'visible skin or fur area is shown clearly and the image is '
-                    'adequate. Use NOT_DOG_SKIN when no dog is recognizable (rooms, '
+                    'visible skin or fur area is shown clearly, subject_scale is not '
+                    'FAR_AWAY, lesion_visibility is CLEAR, a visible abnormality is '
+                    'present, and the image is adequate. Normal or '
+                    'healthy-looking skin must use NO_VISIBLE_LESIONS. Use '
+                    'NOT_DOG_SKIN when no dog is recognizable (rooms, '
                     'floors, furniture, people, objects, scenery). Use '
                     'SKIN_NOT_VISIBLE when the dog is too far away or the affected '
                     'skin area is not clearly visible. Use '
@@ -229,6 +317,57 @@ FINDINGS_TOOL = {
                     'is sufficiently visible and close enough to evaluate. Set false '
                     'when the dog is too far away, too small in the frame, or the '
                     'affected area cannot be seen. Ignored when dog_present is false.'
+                ),
+            },
+            'subject_scale': {
+                'type': 'string',
+                'enum': list(SUBJECT_SCALE_VALUES),
+                'description': (
+                    'How much of the whole uploaded frame the dog and affected skin '
+                    'area occupy. Use CLOSE_UP when the affected area fills most of '
+                    'the frame, MID_RANGE when the dog and affected area are clearly '
+                    'visible at a reasonable distance, and FAR_AWAY when the dog or '
+                    'affected area is small in the overall frame, surrounded by a '
+                    'large border or background, or too distant for reliable '
+                    'fine-detail assessment. FAR_AWAY can never be SUITABLE; use '
+                    'SKIN_NOT_VISIBLE and NOT_ELIGIBLE.'
+                ),
+            },
+            'lesion_visibility': {
+                'type': 'string',
+                'enum': list(LESION_VISIBILITY_VALUES),
+                'description': (
+                    'How clearly a disease-like lesion is visible. NONE: normal '
+                    'skin/normal anatomy, including diffuse pink skin under thin '
+                    'white or light fur, nipples and areolae (a circular or oval '
+                    'raised pink, tan, or brown structure and its surrounding '
+                    'ring), skin folds, normal pigment spots, grooming marks, '
+                    'shadows, a pinpoint red or brown dot, flea dirt, a small '
+                    'nick, one tiny scab, yellowish or greenish fur staining, '
+                    'saliva staining, or scattered pinpoints without surrounding '
+                    'change. SUBTLE: possible mild redness or '
+                    'one small nonspecific mark without a clear lesion pattern; '
+                    'never screenable. CLEAR: a distinct, clearly demarcated lesion '
+                    'that is obvious at a glance and has surrounding change (a patch '
+                    'of erythema with scaling or crusting, a raised plaque, a '
+                    'pustule, an ulcer, or an area of hair loss). Do not call a '
+                    'nipple or areola, fur staining, scattered pinpoints, diffuse '
+                    'discoloration, or mild pinkness CLEAR. SUITABLE requires '
+                    'CLEAR; NONE and SUBTLE can never be '
+                    'SUITABLE.'
+                ),
+            },
+            'abnormality_visible': {
+                'type': 'boolean',
+                'description': (
+                    'True only when a visible abnormality is clearly present in '
+                    'the photographed skin or fur (for example redness, rash, '
+                    'scaling, crusting, hair loss, pustules, swelling, or an open '
+                    'wound or lesion). Normal or healthy-looking skin is false, '
+                    'and a normal photo must use NO_VISIBLE_LESIONS, never '
+                    'SUITABLE. This records a visible finding only; it is not a '
+                    'disease diagnosis. Ignored when no dog or skin area is '
+                    'visible.'
                 ),
             },
             'visible_features': {
@@ -389,10 +528,22 @@ def _normalize_result(tool_input: dict) -> dict:
     skin_area_visible = tool_input.get('skin_area_visible')
     if not isinstance(skin_area_visible, bool):
         raise MalformedClaudeResponse('skin_area_visible must be a boolean.')
+    subject_scale = _enum(
+        tool_input.get('subject_scale'), 'subject_scale', SUBJECT_SCALE_VALUES,
+    )
+    lesion_visibility = _enum(
+        tool_input.get('lesion_visibility'), 'lesion_visibility',
+        LESION_VISIBILITY_VALUES,
+    )
+    abnormality_visible = tool_input.get('abnormality_visible')
+    if not isinstance(abnormality_visible, bool):
+        raise MalformedClaudeResponse('abnormality_visible must be a boolean.')
 
     # Fail-closed downgrade (only ever downgrades): a photo without a dog,
-    # or whose skin/fur area is not sufficiently visible, can never remain
-    # SUITABLE no matter what Claude claimed for image_suitability.
+    # whose skin/fur area is not sufficiently visible, whose subject is too
+    # far away, whose lesion is not clearly visible, or whose skin appears
+    # normal can never remain SUITABLE no matter what Claude claimed for
+    # image_suitability.
     if not dog_present:
         image_suitability = 'NOT_DOG_SKIN'
         screening_eligibility = SCREENING_ELIGIBILITY_NOT_ELIGIBLE
@@ -401,6 +552,27 @@ def _normalize_result(tool_input: dict) -> dict:
         and image_suitability == IMAGE_SUITABILITY_SUITABLE
     ):
         image_suitability = 'SKIN_NOT_VISIBLE'
+        screening_eligibility = SCREENING_ELIGIBILITY_NOT_ELIGIBLE
+    elif (
+        subject_scale == SUBJECT_SCALE_FAR_AWAY
+        and image_suitability in (
+            IMAGE_SUITABILITY_SUITABLE,
+            'NO_VISIBLE_LESIONS',
+        )
+    ):
+        image_suitability = 'SKIN_NOT_VISIBLE'
+        screening_eligibility = SCREENING_ELIGIBILITY_NOT_ELIGIBLE
+    elif (
+        lesion_visibility != LESION_VISIBILITY_CLEAR
+        and image_suitability == IMAGE_SUITABILITY_SUITABLE
+    ):
+        image_suitability = 'NO_VISIBLE_LESIONS'
+        screening_eligibility = SCREENING_ELIGIBILITY_NOT_ELIGIBLE
+    elif (
+        not abnormality_visible
+        and image_suitability == IMAGE_SUITABILITY_SUITABLE
+    ):
+        image_suitability = 'NO_VISIBLE_LESIONS'
         screening_eligibility = SCREENING_ELIGIBILITY_NOT_ELIGIBLE
 
     expected_eligibility = (
@@ -455,6 +627,24 @@ def _normalize_result(tool_input: dict) -> dict:
             raise MalformedClaudeResponse(
                 'A SUITABLE image must show a dog with a visible skin area.',
             )
+        if not abnormality_visible:
+            # Unreachable after the downgrade above; a normal-looking photo
+            # must never be approved for on-device screening.
+            raise MalformedClaudeResponse(
+                'A SUITABLE image must show a visible abnormality.',
+            )
+        if subject_scale == SUBJECT_SCALE_FAR_AWAY:
+            # Unreachable after the downgrade above; a far-away subject must
+            # never be approved for on-device screening.
+            raise MalformedClaudeResponse(
+                'A SUITABLE image cannot be FAR_AWAY.',
+            )
+        if lesion_visibility != LESION_VISIBILITY_CLEAR:
+            # Unreachable after the downgrade above; only a clear lesion may
+            # be approved for on-device screening.
+            raise MalformedClaudeResponse(
+                'A SUITABLE image must show a CLEAR lesion.',
+            )
         if not adequate:
             raise MalformedClaudeResponse(
                 'A SUITABLE image must have adequate image quality.',
@@ -482,6 +672,9 @@ def _normalize_result(tool_input: dict) -> dict:
         'screening_message': SCREENING_MESSAGES[image_suitability],
         'dog_present': dog_present,
         'skin_area_visible': skin_area_visible,
+        'subject_scale': subject_scale,
+        'lesion_visibility': lesion_visibility,
+        'abnormality_visible': abnormality_visible,
         'visible_features': visible_features,
         'image_quality': {
             'adequate': adequate,

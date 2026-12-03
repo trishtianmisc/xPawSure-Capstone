@@ -8,7 +8,9 @@ from rest_framework.views import APIView
 
 from ai_screenings.claude_service import (
     IMAGE_SUITABILITY_SUITABLE,
+    LESION_VISIBILITY_CLEAR,
     SCREENING_ELIGIBILITY_ELIGIBLE,
+    SUBJECT_SCALE_APPROVED,
     ClaudeVisionService,
 )
 from ai_screenings.claude_token import ClaudeTokenError, issue_claude_token, read_claude_token
@@ -264,6 +266,9 @@ class OwnerScreeningListCreateView(APIView):
                     or not isinstance(result, dict)
                     or result.get('image_suitability') != IMAGE_SUITABILITY_SUITABLE
                     or result.get('screening_eligibility') != SCREENING_ELIGIBILITY_ELIGIBLE
+                    or result.get('abnormality_visible') is not True
+                    or result.get('subject_scale') not in SUBJECT_SCALE_APPROVED
+                    or result.get('lesion_visibility') != LESION_VISIBILITY_CLEAR
                 ):
                     return Response(
                         {

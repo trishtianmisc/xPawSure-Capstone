@@ -433,8 +433,12 @@ If the veterinarian changes the diagnosis after reviewing the AI result, the vet
 AI screening is optional for owners.
 
 When image screening is used, the Claude image-validation gate is mandatory. The
-on-device classifier runs only when the gate returns `SUITABLE` and `ELIGIBLE`.
-A failed or rejected gate must not silently bypass validation.
+on-device classifier runs only when the gate returns `SUITABLE`, `ELIGIBLE`,
+`abnormality_visible: true`, a non-`FAR_AWAY` `subject_scale`, and
+`lesion_visibility: CLEAR`. A failed or rejected gate must not silently bypass
+validation; normal-looking skin (`abnormality_visible: false`), far-away/tiny
+subjects (`subject_scale: FAR_AWAY`), and normal or subtle findings
+(`lesion_visibility: NONE/SUBTLE`) are rejected.
 
 AI screening can be initiated by:
 
@@ -470,8 +474,8 @@ confirmation.
 
 Screenings are created only from on-device AI results (`source: DEVICE`).
 Mock or server-fabricated screenings are rejected. A screening can be saved
-only after the image-validation gate approved every photo (suitable and eligible)
-and the on-device classifier produced the prediction. If the review fails or
+only after the image-validation gate approved every photo (suitable, eligible,
+and a visible abnormality) and the on-device classifier produced the prediction. If the review fails or
 does not approve the photo, no screening record is created; the failure state
 is shown to the owner without inventing findings.
 

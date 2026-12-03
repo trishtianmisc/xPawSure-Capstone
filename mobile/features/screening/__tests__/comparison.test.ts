@@ -36,6 +36,9 @@ function claudeWith(
           screening_message: 'The photo is clear enough for screening.',
           dog_present: true,
           skin_area_visible: true,
+          subject_scale: 'CLOSE_UP',
+          lesion_visibility: 'CLEAR',
+          abnormality_visible: true,
           visible_features: ['redness'],
           image_quality: { adequate: true, observations: ['clear enough to review'] },
           condition_assessment: {
@@ -76,5 +79,47 @@ describe('isClaudeValidationApproved', () => {
     )
     assert.equal(isClaudeValidationApproved(claudeWith({ status: 'TIMEOUT' })), false)
     assert.equal(isClaudeValidationApproved(null), false)
+  })
+
+  it('rejects a SUITABLE result without a visible abnormality', () => {
+    const healthy = claudeWith()
+    if (healthy.result) healthy.result.abnormality_visible = false
+    assert.equal(isClaudeValidationApproved(healthy), false)
+
+    const missing = claudeWith()
+    if (missing.result) {
+      delete (missing.result as unknown as Record<string, unknown>).abnormality_visible
+    }
+    assert.equal(isClaudeValidationApproved(missing), false)
+  })
+
+  it('rejects a SUITABLE result with a far-away subject', () => {
+    const farAway = claudeWith()
+    if (farAway.result) farAway.result.subject_scale = 'FAR_AWAY'
+    assert.equal(isClaudeValidationApproved(farAway), false)
+  })
+
+  it('rejects a SUITABLE result without a subject scale', () => {
+    const missing = claudeWith()
+    if (missing.result) {
+      delete (missing.result as unknown as Record<string, unknown>).subject_scale
+    }
+    assert.equal(isClaudeValidationApproved(missing), false)
+  })
+
+  it('rejects a SUITABLE result with a none or subtle lesion', () => {
+    for (const visibility of ['NONE', 'SUBTLE'] as const) {
+      const result = claudeWith()
+      if (result.result) result.result.lesion_visibility = visibility
+      assert.equal(isClaudeValidationApproved(result), false)
+    }
+  })
+
+  it('rejects a SUITABLE result without a lesion visibility', () => {
+    const missing = claudeWith()
+    if (missing.result) {
+      delete (missing.result as unknown as Record<string, unknown>).lesion_visibility
+    }
+    assert.equal(isClaudeValidationApproved(missing), false)
   })
 })

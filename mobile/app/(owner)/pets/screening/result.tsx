@@ -23,6 +23,10 @@ import { CareGuidelinesCard } from '../../../../features/screening/components/Ca
 import { SymptomSummaryCard } from '../../../../features/screening/components/SymptomSummaryCard'
 import { useCreateScreening } from '../../../../features/screening/hooks/useCreateScreening'
 import { buildScreeningSavePayload } from '../../../../features/screening/savePayload'
+import {
+  imageValidationPrecaution,
+  SCREENING_IMAGE_PRECAUTION_MESSAGE,
+} from '../../../../features/screening/constants'
 import type {
   ClaudeAnalysisResponse,
   ClaudeImageSuitability,
@@ -57,17 +61,17 @@ const GATE_META: Record<
   POOR_QUALITY: {
     color: '#E67E22',
     icon: 'image-off-outline',
-    title: 'Photo Not Clear Enough',
+    title: 'Photo Needs Attention',
   },
   NOT_DOG_SKIN: {
     color: '#E67E22',
     icon: 'image-off-outline',
-    title: 'No Dog Detected',
+    title: 'Photo Needs Attention',
   },
   SKIN_NOT_VISIBLE: {
     color: '#E67E22',
     icon: 'image-off-outline',
-    title: 'Skin Area Not Visible',
+    title: 'Photo Needs Attention',
   },
   NO_VISIBLE_LESIONS: {
     color: '#27AE60',
@@ -286,6 +290,16 @@ export default function ResultScreen() {
   // result can ever reach this screen; canBook also requires a claude token.
   const gateFindings = classifierSkipped ? claudeResponse?.result ?? null : null
   const gateMeta = gateFindings ? GATE_META[gateFindings.image_suitability] : null
+  // Every non-SUITABLE image shows the single universal precaution; the
+  // backend's specific status/reason stays internal.
+  const gatePrecaution = gateFindings
+    ? imageValidationPrecaution(gateFindings.image_suitability)
+    : null
+  const gateTitle =
+    gateFindings && gatePrecaution ? 'Photo Needs Attention' : gateMeta?.title ?? ''
+  const gateMessage = gatePrecaution
+    ? SCREENING_IMAGE_PRECAUTION_MESSAGE
+    : gateFindings?.screening_message ?? ''
   const sorted = useMemo(
     () => [...predictions].sort((a, b) => b.confidence - a.confidence),
     [predictions],
@@ -431,8 +445,8 @@ export default function ResultScreen() {
               <View style={[styles.stateIconCircle, { backgroundColor: gateMeta.color + '18' }]}>
                 <MaterialCommunityIcons color={gateMeta.color} name={gateMeta.icon} size={32} />
               </View>
-              <Text style={[styles.stateTitle, { color: gateMeta.color }]}>{gateMeta.title}</Text>
-              <Text style={styles.stateMessage}>{gateFindings.screening_message}</Text>
+              <Text style={[styles.stateTitle, { color: gateMeta.color }]}>{gateTitle}</Text>
+              <Text style={styles.stateMessage}>{gateMessage}</Text>
               <Text style={styles.gateNote}>
                 No on-device disease prediction was produced for this photo.
               </Text>

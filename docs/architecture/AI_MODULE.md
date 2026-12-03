@@ -122,7 +122,7 @@ per-photo status: Pending → Validating → Valid / Invalid)
 
 ↓
 
-Suitable and eligible?
+Suitable + eligible + visible abnormality?
         │
    ┌────┴────┐
    │ No      │ Yes
@@ -329,7 +329,9 @@ POST /api/owner/screenings/vision-analysis/ once per photo
 
 ↓
 
-Per photo: SUITABLE + ELIGIBLE?
+Per photo: SUITABLE + ELIGIBLE + abnormality_visible: true
+           + subject_scale in CLOSE_UP/MID_RANGE
+           + lesion_visibility CLEAR?
    │
    ├─ No → photo marked Invalid; run blocked until the photo is
    │        removed or replaced (never silently excluded)
@@ -413,23 +415,46 @@ calls per session). That endpoint:
 - returns a signed token bound to the owner and image SHA-256;
 - persists nothing.
 
-The gate distinguishes these owner-facing outcomes:
+The gate returns these internal statuses; the mobile app shows one universal
+owner-facing precaution for every non-`SUITABLE` status and keeps the specific
+status/reason for internal processing:
 
-- `NOT_DOG_SKIN` → `No Dog Detected`
-- `SKIN_NOT_VISIBLE` → `Skin Area Not Visible`
-- `NO_VISIBLE_LESIONS` → `Skin Appears Healthy` (with a caveat that this does
-  not rule out disease)
-- `WOUND_OR_INJURY` → `Possible Wound or Injury` (never described as healthy)
-- `POOR_QUALITY` → `Photo Not Clear Enough`
-- `UNCERTAIN` → `Unable to Assess`
+- `NOT_DOG_SKIN`
+- `SKIN_NOT_VISIBLE`
+- `NO_VISIBLE_LESIONS` (with a caveat that this does not rule out disease)
+- `WOUND_OR_INJURY` (never described as healthy)
+- `POOR_QUALITY`
+- `UNCERTAIN`
+
+The universal owner-facing message is:
+`For best results, capture a clear, well-lit photo of your dog's skin. Keep the area centered and close enough to see the details.`
+
+Operational failures (`NOT_CONFIGURED`, timeout, rate limit, provider error,
+malformed response) are not suitability outcomes and keep their diagnostic
+messages.
 
 The review is fail-closed. The prompts require an ordered check — dog present,
-skin area visible, framing, quality — and the backend independently cross-checks
-the structured `dog_present` / `skin_area_visible` facts, downgrading any
-inconsistent `SUITABLE` claim and rejecting missing facts as
-`MALFORMED_RESPONSE`. A photo becomes Valid only on a `SUITABLE` + `ELIGIBLE`
-result; `NOT_CONFIGURED` and every other failure status reject the photo, so
-the classifier never runs and nothing is saved without the gate.
+skin area visible, whole-frame framing/scale, lesion clarity, quality, and a
+visible abnormality — and the backend independently cross-checks the structured
+`dog_present`, `skin_area_visible`, `subject_scale`, `lesion_visibility`, and
+`abnormality_visible` facts, downgrading any inconsistent `SUITABLE` claim and
+rejecting missing, non-boolean, or non-enum facts as `MALFORMED_RESPONSE`.
+Normal-looking skin (`abnormality_visible: false`) is downgraded to
+`NO_VISIBLE_LESIONS` / `NOT_ELIGIBLE`; a far-away subject
+(`subject_scale: FAR_AWAY`) is downgraded to `SKIN_NOT_VISIBLE` /
+`NOT_ELIGIBLE` even when the result claims `NO_VISIBLE_LESIONS`; a
+`lesion_visibility` of `NONE` or `SUBTLE` is downgraded to
+`NO_VISIBLE_LESIONS` / `NOT_ELIGIBLE`; none can pass the gate. Diffuse pink
+skin under thin white/light fur, nipples/areolae, fur or saliva staining,
+pinpoint dots, and scattered pinpoints without surrounding change are `NONE`
+and never `CLEAR`.
+`abnormality_visible` records a visible finding only and is not a diagnosis;
+`subject_scale` records framing only; `lesion_visibility` records lesion
+clarity only. A photo becomes Valid only on a `SUITABLE` + `ELIGIBLE` +
+`abnormality_visible: true` result with `subject_scale` in `CLOSE_UP` or
+`MID_RANGE` and `lesion_visibility: CLEAR`; `NOT_CONFIGURED` and every other
+failure status reject the photo, so the classifier never runs and nothing is
+saved without the gate.
 
 None of these outcomes runs the classifier or displays a disease prediction.
 
@@ -438,8 +463,10 @@ The mobile app runs the on-device classifier only on Valid photos. The final
 repeated once per Valid photo (1 photo = legacy single-image flow, 3-5 photos
 = multi-image flow; exactly 2 photos → 400, more than 5 → 400) plus the session
 metadata: `claude_tokens` (array aligned with the files; each must verify
-against that photo's SHA-256 and be `SUITABLE` + `ELIGIBLE` or the whole
-request → 400), `image_scores` (one 5-number percent vector per photo),
+against that photo's SHA-256 and be `SUITABLE` + `ELIGIBLE` +
+`abnormality_visible: true` with `subject_scale` in `CLOSE_UP` or `MID_RANGE`
+and `lesion_visibility: CLEAR` or the whole request → 400), `image_scores`
+(one 5-number percent vector per photo),
 `aggregated_scores` (5 numbers; the server recomputes the mean from
 `image_scores` and rejects a mismatch > 0.5), `image_count`, and
 `valid_image_count` (must equal the uploaded photo count). The backend

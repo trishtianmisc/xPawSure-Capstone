@@ -52,6 +52,9 @@ export interface ClaudeFindings {
   screening_message: string
   dog_present: boolean
   skin_area_visible: boolean
+  subject_scale: 'CLOSE_UP' | 'MID_RANGE' | 'FAR_AWAY'
+  lesion_visibility: 'NONE' | 'SUBTLE' | 'CLEAR'
+  abnormality_visible: boolean
   visible_features: string[]
   image_quality: ClaudeImageQuality
   condition_assessment: ClaudeConditionAssessment

@@ -2028,8 +2028,9 @@ A screening session uses 1 photo (legacy single-image flow) or 3–5 photos
 create endpoint returns `400`, and more than 5 photos (`MAX_SCREENING_IMAGES =
 5`) also returns `400`. The mobile app prepares one 512 px JPEG per photo and
 first sends each photo — one call per photo — to the Anthropic image-validation
-gate. Only when Claude marks a photo suitable and eligible does that photo run
-through the on-device EfficientNetB0 classifier; a photo whose inference later
+gate. Only when Claude marks a photo suitable and eligible with a visible
+abnormality does that photo run through the on-device EfficientNetB0 classifier;
+a photo whose inference later
 fails is marked Invalid and blocks the run until it is removed or replaced. A
 run requires at least 3 Valid photos (`MIN_VALID_IMAGES = 3`).
 
@@ -2117,6 +2118,9 @@ Response:
           "screening_message": "Dog detected and affected skin area is sufficiently visible.",
           "dog_present": true,
           "skin_area_visible": true,
+          "subject_scale": "MID_RANGE",
+          "lesion_visibility": "CLEAR",
+          "abnormality_visible": true,
           "visible_features": ["Red patches", "Thinning hair around the muzzle"],
           "image_quality": { "adequate": true, "observations": ["..."] },
           "condition_assessment": {
@@ -2251,9 +2255,10 @@ Rules:
   (array length equals the file count), and each token's image SHA-256 must
   match its photo. Invalid, expired, or mismatched tokens return `400`.
 - Each token must represent a completed `OK` review with
-  `image_suitability: "SUITABLE"` and `screening_eligibility: "ELIGIBLE"`.
-  One failed or non-eligible token rejects the whole request with `400`; no
-  classifier result is saved.
+  `image_suitability: "SUITABLE"`, `screening_eligibility: "ELIGIBLE"`,
+  `abnormality_visible: true`, `subject_scale` in `CLOSE_UP` or `MID_RANGE`,
+  and `lesion_visibility: "CLEAR"`. One failed or non-eligible token rejects
+  the whole request with `400`; no classifier result is saved.
 - For multi-image requests, `image_scores` must contain one 5-number vector
   per uploaded photo and `valid_image_count` must equal the uploaded photo
   count; `aggregated_scores` must match the server-recomputed mean of
@@ -2321,6 +2326,9 @@ Response `200`:
     "screening_message": "The image is too blurry or dark. Please take another photo with better lighting and focus.",
     "dog_present": true,
     "skin_area_visible": true,
+    "subject_scale": "MID_RANGE",
+    "lesion_visibility": "SUBTLE",
+    "abnormality_visible": true,
     "visible_features": ["The image is blurred"],
     "image_quality": { "adequate": false, "observations": ["..."] },
     "condition_assessment": {
@@ -2337,32 +2345,86 @@ Response `200`:
 
 `image_suitability` values:
 
-- `SUITABLE` (a dog is present with a sufficiently visible skin/fur area and
-  the photo is clear enough to assess a supported canine skin disease)
-- `POOR_QUALITY` (the image is too blurry or dark; shown as
-  `Photo Not Clear Enough`)
-- `NOT_DOG_SKIN` (no dog detected in the photo; shown as `No Dog Detected`)
+- `SUITABLE` (a dog is present with a sufficiently visible skin/fur area, the
+  subject is not `FAR_AWAY`, `lesion_visibility` is `CLEAR`, a visible
+  abnormality is clearly present, and the photo is clear enough to assess a
+  supported canine skin disease)
+- `POOR_QUALITY` (the image is too blurry or dark; the owner app shows the
+  universal photo precaution message)
+- `NOT_DOG_SKIN` (no dog detected in the photo; the owner app shows the
+  universal photo precaution message)
 - `SKIN_NOT_VISIBLE` (the dog is too far away or the affected skin area is
-  not clearly visible; shown as `Skin Area Not Visible`)
-- `NO_VISIBLE_LESIONS` (canine skin is visible and appears normal; shown as
-  `Skin Appears Healthy` with a does-not-rule-out-disease caveat)
-- `WOUND_OR_INJURY` (more consistent with a wound or injury; shown as
-  `Possible Wound or Injury`, never as healthy skin)
-- `UNCERTAIN` (cannot be confidently assessed)
+  not clearly visible; the owner app shows the universal photo precaution
+  message)
+- `NO_VISIBLE_LESIONS` (canine skin is visible and appears normal; kept
+  distinct internally from the other rejection statuses; the owner app shows
+  the universal photo precaution message)
+- `WOUND_OR_INJURY` (more consistent with a wound or injury, never as healthy
+  skin; the owner app shows the universal photo precaution message)
+- `UNCERTAIN` (cannot be confidently assessed; the owner app shows the
+  universal photo precaution message)
+
+`subject_scale` values:
+
+- `CLOSE_UP` (the affected skin area fills most of the frame)
+- `MID_RANGE` (the dog and affected area are clearly visible at a reasonable
+  distance)
+- `FAR_AWAY` (the dog or affected area is small in the overall frame,
+  surrounded by a large border/background, or too distant for reliable
+  fine-detail assessment). `FAR_AWAY` is never eligible: `SUITABLE` and
+  `NO_VISIBLE_LESIONS` results are downgraded to `SKIN_NOT_VISIBLE` /
+  `NOT_ELIGIBLE`.
+
+`lesion_visibility` values:
+
+- `NONE` — normal skin or normal anatomy only: diffuse pink skin under
+  thin white/light fur, nipples and areolae (including a circular or oval
+  raised pink, tan, or brown structure and its surrounding ring), skin folds,
+  normal pigment spots, grooming marks, shadows, a pinpoint red or brown dot,
+  flea dirt, a small nick, one tiny scab, yellowish/greenish fur staining,
+  saliva staining, or scattered pinpoints without surrounding change.
+- `SUBTLE` — possible mild redness or one small nonspecific mark without a
+  clear lesion pattern; never screenable.
+- `CLEAR` — a distinct, clearly demarcated lesion that is obvious at a glance
+  and has surrounding change, such as a patch of erythema with scaling or
+  crusting, a raised plaque, a pustule, an ulcer, or an area of hair loss.
+  A nipple/areola, fur staining, scattered pinpoints, diffuse discoloration,
+  or mild pinkness is never `CLEAR`. `SUITABLE` requires `CLEAR`; `NONE` and
+  `SUBTLE` are never eligible and downgrade a `SUITABLE` claim to
+  `NO_VISIBLE_LESIONS` / `NOT_ELIGIBLE`.
+
+The server still returns an internal `screening_message` for diagnostics and
+telemetry, but the owner app does not render per-status rejection copy. Every
+non-`SUITABLE` result shows the one universal precaution message; operational
+failures (timeouts, rate limits, provider errors, incomplete responses) keep
+their diagnostic `detail`.
+
+`abnormality_visible` is a visible-finding fact only; it is not a disease
+diagnosis and never confirms a condition. `subject_scale` is a framing fact
+only and `lesion_visibility` is a lesion-clarity fact only; neither identifies
+a disease.
 
 The review is a fail-closed gate: the backend cross-checks the structured
-`dog_present` and `skin_area_visible` facts against the claimed suitability
-and downgrades any inconsistent `SUITABLE` result (`dog_present: false` →
-`NOT_DOG_SKIN`, `skin_area_visible: false` → `SKIN_NOT_VISIBLE`, both
-`NOT_ELIGIBLE`). A response missing either fact is rejected as
+`dog_present`, `skin_area_visible`, `subject_scale`, `lesion_visibility`, and
+`abnormality_visible` facts against the claimed suitability and downgrades any
+inconsistent `SUITABLE` result (`dog_present: false` → `NOT_DOG_SKIN`,
+`skin_area_visible: false` → `SKIN_NOT_VISIBLE`, `subject_scale: FAR_AWAY` →
+`SKIN_NOT_VISIBLE`, `lesion_visibility: NONE/SUBTLE` →
+`NO_VISIBLE_LESIONS`, `abnormality_visible: false` → `NO_VISIBLE_LESIONS`, all
+`NOT_ELIGIBLE`). A `FAR_AWAY` result that claims `NO_VISIBLE_LESIONS` is also
+downgraded to `SKIN_NOT_VISIBLE`. A response missing any of these facts, or
+carrying a non-boolean/non-enum value, is rejected as
 `MALFORMED_RESPONSE`. Every failure status (`NOT_CONFIGURED`, `TIMEOUT`,
 `RATE_LIMITED`, `QUOTA_EXHAUSTED`, `MALFORMED_RESPONSE`, `PROVIDER_ERROR`)
 marks the photo invalid in the mobile app — a photo is never auto-Valid
-without a `SUITABLE` + `ELIGIBLE` review.
+without a `SUITABLE` + `ELIGIBLE` review that reports a visible abnormality,
+a non-`FAR_AWAY` subject scale, and a `CLEAR` lesion.
 
 Only `SUITABLE` may pair with `screening_eligibility: "ELIGIBLE"`. Every other
 suitability value is `NOT_ELIGIBLE`; the mobile app must not run the classifier
-and the final create endpoint rejects the token.
+and the final create endpoint requires `SUITABLE` + `ELIGIBLE` +
+`abnormality_visible: true` + `subject_scale` in `CLOSE_UP` or `MID_RANGE` +
+`lesion_visibility: "CLEAR"`.
 
 Status values:
 

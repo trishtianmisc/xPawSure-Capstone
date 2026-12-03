@@ -111,31 +111,53 @@ photo whose on-device inference later fails is marked Invalid and blocks the
 run until it is removed or replaced — it is never silently excluded. The app
 prepares one 512 px JPEG per photo for the gate.
 
+Every non-`SUITABLE` photo shows one universal owner-facing precaution
+(`features/screening/constants.ts`); the backend's specific status and reason
+stay internal. Operational failures (timeout, rate limit, provider error,
+`NOT_CONFIGURED`, malformed response) keep their diagnostic messages because
+they are not suitability outcomes.
+
 Capture guidance (real-time, advisory):
 
 - Tapping **Take Photo** (or a slot's camera action) opens an in-app
   `CameraView` modal (`expo-camera`) instead of the system camera app
   (`features/screening/components/CameraGuidanceModal.tsx`)
-- While the preview is open, `useCameraGuidance` samples one tiny snapshot
-  every ~1.5 s (`takePictureAsync` at low quality), resizes it to 160 px, and
+- While the preview is open, `useCameraGuidance` targets one tiny snapshot
+  every ~0.5 s (`takePictureAsync` at low quality), resizes it to 160 px, and
   analyzes it **on-device only** — no Claude call, no backend request, no
-  classifier run
-- `frameAnalysis.ts` computes sharpness (Laplacian variance) plus a
-  skin/fur-tone region mask (coverage, centre coverage, centroid offset,
-  edge touch); `cameraGuidance.ts` classifies the frame as TOO_FAR, GOOD,
-  TOO_CLOSE, POOR_FRAMING, or BLURRY and stabilizes the banner (a state must
-  hold 2 consecutive samples before the message switches, so it never
-  flickers)
-- The banner shows the fixed guidance messages (e.g. "Move closer to the
-  affected skin area."), colour-coded red/green/yellow/orange, above a subtle
-  corner-bracket framing guide
+  classifier run. Sampling stays serialized and is paused while the user
+  captures, so the two camera operations never race
+- `frameAnalysis.ts` computes sharpness (Laplacian variance), lighting
+  metrics (mean luminance, dark fraction, clipped-bright fraction), and a
+  skin/fur-tone connected-component mask (dominant region coverage, bbox
+  centre offset, width/height fractions, edge contact). The mask is an
+  **approximate framing heuristic, not a dog detector or skin-lesion
+  detector**; thresholds are initial values intended for on-device tuning
+- `cameraGuidance.ts` classifies the frame with this priority: poor lighting →
+  subject not detected → too far → too close → poor framing → blurry → getting
+  closer → good. `TOO_FAR` appears immediately; all other states need 2
+  consecutive samples, and leaving `TOO_FAR` also requires 2 non-`TOO_FAR`
+  samples (hysteresis without a delayed distance warning). `TOO_CLOSE` uses
+  subject coverage and both bbox dimensions, not edge contact alone, so a
+  properly framed close-up that naturally touches the frame boundary is not
+  warned unnecessarily
+- The banner shows the fixed guidance messages — e.g. "Move closer to your
+  dog's affected skin area.", "Getting closer...", "Good distance! Keep the
+  affected skin area in focus.", "Move slightly farther away.", "Point your
+  camera toward your dog's affected skin area.", "Improve the lighting so the
+  affected area is visible." — colour-coded, above a subtle corner-bracket
+  framing guide
 - This is **approximate framing and image-quality guidance, not lesion
-  detection** — black/white coats and unusual lighting weaken the tone
-  heuristic. The final captured photo still goes through the existing
-  per-image backend validation, which remains authoritative
+  detection** — black/white coats, warm backgrounds, and unusual lighting
+  weaken the tone heuristic. A true on-device detector (for example
+  `react-native-fast-tflite` with a lightweight SSD/EfficientDet-lite/YOLO
+  model) is a future option and is not part of this build. The final captured
+  photo still goes through the existing per-image backend validation, which
+  remains authoritative
 - Capture is never blocked: when the banner shows a warning, the shutter asks
-  "Adjust your shot" with **Cancel / Capture Anyway**. Gallery selection and
-  the 5-image workflow are unchanged
+  "Adjust your shot" with **Cancel / Capture Anyway**. `GETTING_CLOSER` is
+  progress feedback and does not trigger the confirmation dialog. Gallery
+  selection and the 5-image workflow are unchanged
 - After 3 consecutive sample failures the loop stops and the banner reports
   "Live guidance unavailable" — the shutter keeps working
 
@@ -143,16 +165,25 @@ Backend image validation (Anthropic):
 
 - Runs before the on-device classifier, once per added photo
 - Returns `image_suitability`, `screening_eligibility`, a screening message,
-  visible features, image-quality observations, condition assessment, and a
-  veterinary recommendation
-- Never returns a confidence percentage or a diagnosis
-- Rejects blurred, non-dog, healthy-looking, wound/injury, and ambiguous images
-  without forcing a disease category
+  the `dog_present` / `skin_area_visible` / `subject_scale` /
+  `lesion_visibility` / `abnormality_visible` gate facts, visible features,
+  image-quality observations, condition assessment, and a veterinary
+  recommendation
+- Never returns a confidence percentage or a diagnosis; `abnormality_visible`
+  records a visible finding only, `subject_scale` records framing only, and
+  `lesion_visibility` records lesion clarity only
+- Rejects blurred, non-dog, healthy-looking, far-away/tiny, wound/injury, and
+  ambiguous images without forcing a disease category
+- The app independently requires the three boolean facts,
+  `abnormality_visible === true`, `subject_scale` in `CLOSE_UP` or
+  `MID_RANGE`, and `lesion_visibility === 'CLEAR'` for approval; a missing or
+  false fact is Invalid even if the backend claimed `SUITABLE`
 
 On-device classifier (TensorFlow.js):
 
-- Runs only on Valid photos (the gate returned `SUITABLE` and `ELIGIBLE` for
-  that photo)
+- Runs only on Valid photos (the gate returned `SUITABLE` + `ELIGIBLE` +
+  `abnormality_visible: true`, `subject_scale` in `CLOSE_UP` or `MID_RANGE`,
+  and `lesion_visibility: CLEAR` for that photo)
 - Runs on every Valid photo, producing one complete 5-class score vector per
   photo (percent, 0-100, 2 dp)
 - Returns the predicted condition, confidence score, top N predictions, and

@@ -15,7 +15,7 @@
 The AI Screening module provides preliminary canine skin disease screening using
 an on-device EfficientNetB0 classifier (TensorFlow.js). The backend first runs an
 image-validation gate through the Anthropic API; only a suitable, eligible image
-proceeds to the classifier.
+with a visible abnormality proceeds to the classifier.
 
 Both outputs are decision support only. They never replace veterinarian
 diagnosis, and they are never merged into a combined probability.
@@ -71,8 +71,9 @@ Creation flow:
    to the owner and that photo's SHA-256. Nothing is persisted by this
    endpoint. Each photo has its own status: Pending, Validating, Valid,
    Invalid.
-3. A photo whose gate returns `image_suitability = SUITABLE` and
-   `screening_eligibility = ELIGIBLE` is marked Valid, and the mobile app runs
+3. A photo whose gate returns `image_suitability = SUITABLE`,
+   `screening_eligibility = ELIGIBLE`, a non-`FAR_AWAY` `subject_scale`, and
+   `lesion_visibility = CLEAR` is marked Valid, and the mobile app runs
    the on-device classifier on that JPEG — one complete 5-class score vector
    per photo. A run needs at least 3 Valid photos (`MIN_VALID_IMAGES = 3`); a
    photo whose inference fails is marked Invalid and blocks the run until it is
@@ -215,6 +216,12 @@ If the owner later visits a clinic, the screening may be linked to a Consultatio
 | AIS_VALID_IMAGE_COUNT | INTEGER | NULL — photos actually analyzed (equals the uploaded file count in a multi-image request); `null` for legacy screenings (added in `0009`) |
 | AIS_CREATED_AT | TIMESTAMP | DEFAULT NOW() |
 
+`AIS_CLAUDE_RESULT` stores the normalized review, including the
+`dog_present`, `skin_area_visible`, `subject_scale`, `lesion_visibility`, and
+`abnormality_visible` gate facts; the new facts need no schema change. A
+`lesion_visibility` of `NONE` or `SUBTLE` on a `SUITABLE` claim is stored as
+`NO_VISIBLE_LESIONS` / `NOT_ELIGIBLE`.
+
 ---
 
 # Screening Status
@@ -288,9 +295,11 @@ review service or stored.
 
 The signed Claude result token is bound to the owner and the image SHA-256; it
 expires after the configured lifetime. A token cannot be reused with a different
-image or user. Only an `OK` token with `image_suitability = SUITABLE` and
-`screening_eligibility = ELIGIBLE` can be saved; failed or rejected tokens return
-`400` and do not create a screening.
+image or user. Only an `OK` token with `image_suitability = SUITABLE`,
+`screening_eligibility = ELIGIBLE`, `abnormality_visible = true`,
+`subject_scale` in `CLOSE_UP`/`MID_RANGE`, and `lesion_visibility = CLEAR`
+can be saved; failed or rejected tokens return `400` and do not create a
+screening.
 
 The AI-vs-vet verdict (`AIS_IS_CORRECT`) is computed once, when the linked
 consultation's diagnosis is saved.

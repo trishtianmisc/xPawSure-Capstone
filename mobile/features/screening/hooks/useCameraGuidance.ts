@@ -29,8 +29,8 @@ import {
   type GuidanceStabilizer,
 } from '../cameraGuidance'
 
-/** Delay between guidance samples. Keeps CPU/battery cost low and leaves the preview responsive. */
-const SAMPLE_INTERVAL_MS = 1500
+/** Target delay between guidance samples. Analysis time is subtracted from the next wait. */
+const SAMPLE_INTERVAL_MS = 500
 
 /** Samples are resized to this width (aspect preserved) before decoding. */
 const SAMPLE_MAX_WIDTH = 160
@@ -145,8 +145,8 @@ export function useCameraGuidance(active: boolean): CameraGuidance {
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | null = null
 
-    const schedule = () => {
-      if (!cancelled) timer = setTimeout(() => void tick(), SAMPLE_INTERVAL_MS)
+    const schedule = (delayMs = SAMPLE_INTERVAL_MS) => {
+      if (!cancelled) timer = setTimeout(() => void tick(), Math.max(0, delayMs))
     }
 
     const tick = async () => {
@@ -164,6 +164,7 @@ export function useCameraGuidance(active: boolean): CameraGuidance {
         return
       }
 
+      const sampleStartedAt = Date.now()
       loopBusyRef.current = true
       try {
         const picture = await camera.takePictureAsync({
@@ -206,7 +207,7 @@ export function useCameraGuidance(active: boolean): CameraGuidance {
         }
       }
       loopBusyRef.current = false
-      schedule()
+      schedule(SAMPLE_INTERVAL_MS - (Date.now() - sampleStartedAt))
     }
 
     schedule()

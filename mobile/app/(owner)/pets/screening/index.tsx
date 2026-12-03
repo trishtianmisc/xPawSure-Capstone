@@ -50,6 +50,9 @@ import type { ClaudeAnalysisResponse } from '../../../../features/screening/type
 // Submission-gate rules: minimum validated images and attention-block logic.
 import { evaluateRunGate } from '../../../../features/screening/runGate'
 
+// Single owner-facing precaution shown for every photo that fails validation.
+import { SCREENING_IMAGE_PRECAUTION_MESSAGE } from '../../../../features/screening/constants'
+
 // In-app camera modal providing real-time distance/framing guidance.
 import { CameraGuidanceModal } from '../../../../features/screening/components/CameraGuidanceModal'
 
@@ -82,7 +85,7 @@ interface ImageSlot {
   status: SlotStatus
   /** Prepared (normalized JPEG) URI used for preview, validation, and inference. */
   uri: string | null
-  /** Validation message shown on invalid slots (Claude's screening_message, etc.). */
+  /** Validation feedback shown on invalid slots (universal precaution or operational detail). */
   message: string | null
   /** Full backend validation response (includes the signed save token when OK). */
   response: ClaudeAnalysisResponse | null
@@ -120,6 +123,12 @@ const IMAGE_SUITABILITY_VALUES = new Set<string>([
 
 // Accepted screening-eligibility values from the backend validation response.
 const SCREENING_ELIGIBILITY_VALUES = new Set<string>(['ELIGIBLE', 'NOT_ELIGIBLE'])
+
+// Accepted whole-frame subject-scale values from the backend validation response.
+const SUBJECT_SCALE_VALUES = new Set<string>(['CLOSE_UP', 'MID_RANGE', 'FAR_AWAY'])
+
+// Accepted lesion-visibility values from the backend validation response.
+const LESION_VISIBILITY_VALUES = new Set<string>(['NONE', 'SUBTLE', 'CLEAR'])
 
 // Extracts a readable error detail from an API response when one is provided.
 function requestErrorDetail(error: unknown): string | null {
@@ -320,6 +329,9 @@ export default function CaptureScreen() {
       !gate.screening_message.trim() ||
       typeof gate.dog_present !== 'boolean' ||
       typeof gate.skin_area_visible !== 'boolean' ||
+      !SUBJECT_SCALE_VALUES.has(gate.subject_scale) ||
+      !LESION_VISIBILITY_VALUES.has(gate.lesion_visibility) ||
+      typeof gate.abnormality_visible !== 'boolean' ||
       !Array.isArray(gate.visible_features) ||
       !gate.image_quality ||
       typeof gate.image_quality.adequate !== 'boolean' ||
@@ -334,7 +346,10 @@ export default function CaptureScreen() {
     }
 
     if (!isClaudeValidationApproved(response)) {
-      applyValidation(index, uri, { status: 'invalid', message: gate.screening_message })
+      applyValidation(index, uri, {
+        status: 'invalid',
+        message: SCREENING_IMAGE_PRECAUTION_MESSAGE,
+      })
       return
     }
 
@@ -482,7 +497,7 @@ export default function CaptureScreen() {
     Alert.alert(
       `Photo ${index + 1}`,
       slot.status === 'invalid'
-        ? slot.message ?? 'This photo is not valid for screening. Replace or remove it.'
+        ? slot.message ?? SCREENING_IMAGE_PRECAUTION_MESSAGE
         : 'Remove this photo or replace it with another one.',
       [
         { text: 'Cancel', style: 'cancel' },
@@ -956,29 +971,16 @@ export default function CaptureScreen() {
           </View>
         )}
 
-        {/* Photo tips explain how to capture a useful image of the affected skin area. */}
+        {/* Photo tips show one universal precaution for every photo. */}
         <View style={styles.tipsCard}>
           <View style={styles.tipsHeader}>
             <MaterialCommunityIcons color={colors.textSecondary} name="camera" size={18} />
             <Text style={styles.tipsTitle}>Photo Tips</Text>
           </View>
 
-          {/* First photo quality recommendation. */}
           <View style={styles.tipsBullet}>
             <Text style={styles.tipsDot}>•</Text>
-            <Text style={styles.tipsText}>Ensure good lighting on the affected area</Text>
-          </View>
-
-          {/* Second photo quality recommendation. */}
-          <View style={styles.tipsBullet}>
-            <Text style={styles.tipsDot}>•</Text>
-            <Text style={styles.tipsText}>Take a close-up photo of the skin condition</Text>
-          </View>
-
-          {/* Third photo quality recommendation. */}
-          <View style={styles.tipsBullet}>
-            <Text style={styles.tipsDot}>•</Text>
-            <Text style={styles.tipsText}>Blurred or poorly lit photos cannot be screened</Text>
+            <Text style={styles.tipsText}>{SCREENING_IMAGE_PRECAUTION_MESSAGE}</Text>
           </View>
         </View>
 
