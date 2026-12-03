@@ -83,13 +83,6 @@ export function ClinicProfileCard({
           <div className="py-4 sm:py-5">
             <InfoRow label="Address" value={profile.address || '—'} />
           </div>
-          <div className="py-4 sm:py-5">
-            <InfoRow
-              label="License Number"
-              value={profile.license_number || '—'}
-              hint={!profile.license_number ? 'Not set. Only Super Admin can change once set.' : undefined}
-            />
-          </div>
         </dl>
 
         <div className="mt-6 flex justify-end">

@@ -11,14 +11,22 @@ import {
   clinicService,
 } from '../services/clinic.service'
 
-const STATUS_VARIANTS: Record<string, 'success' | 'warning' | 'error' | 'info' | 'default'> = {
-  ACTIVE: 'success',
-  INACTIVE: 'warning',
-  SUSPENDED: 'error',
-  ARCHIVED: 'default',
+const STATUS_VARIANTS: Record<string,'success' | 'warning' | 'error' | 'info' | 'default' | 'orange'> = {
+  ACTIVE: 'info',
+  INACTIVE: 'success',
+  SUSPENDED: 'warning',
+  ARCHIVED: 'orange',
+
 }
 
-const PAGE_SIZE = 20
+const STATUS_ROW_COLORS: Record<string, string> = {
+  ACTIVE: 'bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/30 dark:hover:bg-blue-950/50',
+  INACTIVE: 'bg-green-555 hover:bg-green-100 dark:bg-green-950/30 dark:hover:bg-green-950/50',
+  SUSPENDED: 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/30 dark:hover:bg-amber-950/50',
+  ARCHIVED: 'bg-orange-50 hover:bg-orange-100 dark:bg-orange-950/30 dark:hover:bg-orange-950/50',
+}
+
+const PAGE_SIZE = 2
 
 export function ClinicListPage() {
   const navigate = useNavigate()
@@ -147,8 +155,9 @@ export function ClinicListPage() {
                   {data.results.map((clinic) => (
                     <tr
                       key={clinic.id}
-                      className="cursor-pointer transition hover:bg-amber-50/50 dark:hover:bg-amber-900/10"
-                      onClick={() => navigate(`/super-admin/clinics/${clinic.id}`)}
+                      className={`cursor-pointer transition ${
+  STATUS_ROW_COLORS[clinic.status] ?? 'hover:bg-amber-50/50 dark:hover:bg-amber-900/10'
+}`}
                     >
                       <td className="px-5 py-4 font-medium text-stone-900 dark:text-stone-100">{clinic.name}</td>
                       <td className="px-5 py-4 text-stone-500 dark:text-stone-400">{clinic.email}</td>

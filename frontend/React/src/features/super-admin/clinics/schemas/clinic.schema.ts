@@ -24,7 +24,6 @@ export const clinicSchema = z.object({
   address: z.string().optional(),
   latitude: optionalCoordinate(-90, 90, 'Latitude'),
   longitude: optionalCoordinate(-180, 180, 'Longitude'),
-  license_number: z.string().optional(),
 }).refine(
   (data) => (data.latitude === undefined) === (data.longitude === undefined),
   {

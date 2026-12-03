@@ -8,6 +8,7 @@ import { useToast } from '../../../../components/ui/ToastContext'
 import { apiErrorMessage } from '../../../../utils/error'
 import { formatDateTime } from '../../../../utils/format'
 import { DashboardLayout } from '../../dashboard/components/DashboardLayout'
+import { adminService } from '../../admins/services/admin.service'
 import { clinicService } from '../services/clinic.service'
 import { ClinicAdminsTab } from '../tabs/ClinicAdminsTab'
 import { ClinicActivityTab } from '../tabs/ClinicActivityTab'
@@ -57,7 +58,12 @@ interface EditFormValues {
   email: string
   phone: string
   address: string
-  license_number: string
+}
+
+interface PasswordFormValues {
+  adminId: string
+  newPassword: string
+  confirmPassword: string
 }
 
 export function ClinicDetailPage() {
@@ -67,6 +73,7 @@ export function ClinicDetailPage() {
   const queryClient = useQueryClient()
 
   const [editOpen, setEditOpen] = useState(false)
+  const [passwordOpen, setPasswordOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<TabKey>('overview')
 
   const { data: clinic, isLoading, error } = useQuery({
@@ -83,6 +90,20 @@ export function ClinicDetailPage() {
     reset,
   } = useForm<EditFormValues>()
 
+  const {
+    formState: { errors: passwordErrors },
+    getValues,
+    handleSubmit: handlePasswordSubmit,
+    register: registerPassword,
+    reset: resetPassword,
+  } = useForm<PasswordFormValues>()
+
+  const { data: clinicAdmins, isLoading: adminsLoading, error: adminsError } = useQuery({
+    queryKey: ['super-admin-clinic-admins', id],
+    queryFn: () => adminService.listForClinic(id!),
+    enabled: passwordOpen && Boolean(id),
+  })
+
   const openEdit = useCallback(() => {
     if (!clinic) return
     reset({
@@ -90,7 +111,6 @@ export function ClinicDetailPage() {
       email: clinic.email,
       phone: clinic.phone,
       address: clinic.address,
-      license_number: clinic.license_number,
     })
     setEditOpen(true)
   }, [clinic, reset])
@@ -116,6 +136,17 @@ export function ClinicDetailPage() {
     onError: (err) => {
       showToast(apiErrorMessage(err), 'error')
     },
+  })
+
+  const passwordMutation = useMutation({
+    mutationFn: ({ adminId, newPassword }: PasswordFormValues) =>
+      adminService.setPassword(adminId, newPassword),
+    onSuccess: () => {
+      setPasswordOpen(false)
+      resetPassword()
+      showToast('Clinic Admin password updated.', 'success')
+    },
+    onError: (err) => showToast(apiErrorMessage(err), 'error'),
   })
 
   const deleteMutation = useMutation({
@@ -185,11 +216,6 @@ export function ClinicDetailPage() {
                 <Badge variant={STATUS_VARIANTS[clinic.status] ?? 'default'}>
                   {CLINIC_STATUS_LABELS[clinic.status] ?? clinic.status}
                 </Badge>
-                {clinic.license_number && (
-                  <span className="rounded-full border border-amber-200/20 bg-white/5 px-3 py-1.5 text-sm text-amber-100/80">
-                    License {clinic.license_number}
-                  </span>
-                )}
               </div>
             </div>
           </div>
@@ -242,9 +268,6 @@ export function ClinicDetailPage() {
                     </div>
                     <div className="py-4 sm:py-5">
                       <InfoRow label="Phone" value={clinic.phone || '—'} />
-                    </div>
-                    <div className="py-4 sm:py-5">
-                      <InfoRow label="License number" value={clinic.license_number || '—'} />
                     </div>
                     <div className="py-4 sm:py-5">
                       <InfoRow label="Address" value={clinic.address || '—'} />
@@ -318,13 +341,19 @@ export function ClinicDetailPage() {
                     Edit
                   </h3>
                   <p className="mt-1 text-xs text-stone-400 dark:text-stone-500">Modify clinic information.</p>
-                  <div className="mt-4">
+                  <div className="mt-4 flex items-center justify-between gap-3">
                     <Button
                       size="sm"
                       variant="secondary"
                       onClick={openEdit}
                     >
                       Edit Clinic
+                    </Button>
+                    <Button size="sm" type="button" onClick={() => {
+                      resetPassword()
+                      setPasswordOpen(true)
+                    }}>
+                      Set New Password
                     </Button>
                   </div>
                 </Card>
@@ -389,11 +418,6 @@ export function ClinicDetailPage() {
             label="Address"
             rows={3}
           />
-          <Input
-            {...register('license_number')}
-            error={errors.license_number?.message}
-            label="License number"
-          />
           {updateMutation.isError && (
             <Alert variant="error">
               {apiErrorMessage(updateMutation.error)}
@@ -402,6 +426,73 @@ export function ClinicDetailPage() {
           <div className="flex items-center justify-end gap-3 pt-2">
             <Button variant="secondary" onClick={() => setEditOpen(false)}>Cancel</Button>
             <Button loading={updateMutation.isPending} type="submit">Save Changes</Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        open={passwordOpen}
+        onClose={() => setPasswordOpen(false)}
+        title="Set Clinic Admin Password"
+      >
+        <form
+          className="space-y-4"
+          noValidate
+          onSubmit={handlePasswordSubmit((values) => passwordMutation.mutate(values))}
+        >
+          <div className="space-y-1.5">
+            <label className="block text-sm font-semibold text-stone-800 dark:text-stone-200" htmlFor="clinic-admin-select">
+              Clinic Admin
+            </label>
+            <select
+              id="clinic-admin-select"
+              className="h-11 w-full rounded-xl border border-stone-300 bg-white px-4 text-sm dark:border-stone-600 dark:bg-stone-800 dark:text-stone-100"
+              disabled={adminsLoading || !clinicAdmins?.length}
+              {...registerPassword('adminId', { required: 'Select a Clinic Admin.' })}
+            >
+              <option value="">{adminsLoading ? 'Loading admins…' : 'Select an admin'}</option>
+              {clinicAdmins?.map((admin) => (
+                <option key={admin.id} value={admin.id}>
+                  {admin.first_name} {admin.last_name} ({admin.email})
+                </option>
+              ))}
+            </select>
+            {passwordErrors.adminId && <p className="text-sm text-red-600">{passwordErrors.adminId.message}</p>}
+            {adminsError && <p className="text-sm text-red-600">{apiErrorMessage(adminsError)}</p>}
+            {!adminsLoading && clinicAdmins?.length === 0 && (
+              <p className="text-sm text-stone-500">This clinic has no Clinic Admin accounts.</p>
+            )}
+          </div>
+          <Input
+            {...registerPassword('newPassword', {
+              required: 'Enter a new password.',
+              minLength: { value: 16, message: 'Use at least 16 characters.' },
+              validate: {
+                uppercase: (value) => /[A-Z]/.test(value) || 'Include an uppercase letter.',
+                lowercase: (value) => /[a-z]/.test(value) || 'Include a lowercase letter.',
+                number: (value) => /\d/.test(value) || 'Include a number.',
+                special: (value) => /[^A-Za-z0-9]/.test(value) || 'Include a special character.',
+              },
+            })}
+            error={passwordErrors.newPassword?.message}
+            label="New password"
+            type="password"
+            autoComplete="new-password"
+          />
+          <Input
+            {...registerPassword('confirmPassword', {
+              required: 'Confirm the new password.',
+              validate: (value) => value === getValues('newPassword') || 'Passwords do not match.',
+            })}
+            error={passwordErrors.confirmPassword?.message}
+            label="Confirm password"
+            type="password"
+            autoComplete="new-password"
+          />
+          <p className="text-xs text-stone-500">At least 16 characters, including uppercase, lowercase, number, and special character.</p>
+          <div className="flex justify-end gap-3 pt-2">
+            <Button variant="secondary" type="button" onClick={() => setPasswordOpen(false)}>Cancel</Button>
+            <Button loading={passwordMutation.isPending} disabled={!clinicAdmins?.length} type="submit">Set New Password</Button>
           </div>
         </form>
       </Modal>

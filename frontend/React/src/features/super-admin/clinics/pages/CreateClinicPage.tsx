@@ -23,7 +23,6 @@ export function CreateClinicPage() {
       email: '',
       phone: '',
       address: '',
-      license_number: '',
     },
     resolver: clinicResolver,
   })
@@ -130,12 +129,6 @@ export function CreateClinicPage() {
                   />
                 </div>
               </div>
-
-              <Input
-                {...register('license_number')}
-                label="License number"
-                placeholder="e.g. LDN-2026-001"
-              />
             </div>
           </Card>
 

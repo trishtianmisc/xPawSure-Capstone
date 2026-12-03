@@ -37,6 +37,10 @@ export const adminService = {
     return response.data
   },
 
+  async setPassword(adminUserId: string, password: string): Promise<void> {
+    await http.post(`/super-admin/admins/${adminUserId}/set-password/`, { password })
+  },
+
   async deactivate(adminUserId: string): Promise<{ is_active: boolean }> {
     const response = await http.post(`/super-admin/admins/${adminUserId}/deactivate/`)
     return response.data

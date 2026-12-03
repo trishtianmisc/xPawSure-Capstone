@@ -11,7 +11,7 @@ import { useAdminAction, useClinicAdmins } from '../hooks/useAdmins'
 
 import type { ClinicAdmin } from '../types/admin.types'
 
-const PAGE_SIZE = 20
+const PAGE_SIZE = 2
 
 const STATUS_VARIANTS: Record<string, 'success' | 'warning' | 'error' | 'info' | 'default'> = {
   ACTIVE: 'success',

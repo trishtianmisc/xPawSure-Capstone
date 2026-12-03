@@ -7,7 +7,6 @@ export interface CreateClinicPayload {
   address?: string
   latitude?: number
   longitude?: number
-  license_number?: string
 }
 
 export interface UpdateClinicPayload {
@@ -15,7 +14,6 @@ export interface UpdateClinicPayload {
   email?: string
   phone?: string
   address?: string
-  license_number?: string
 }
 
 export interface ClinicResponse {
