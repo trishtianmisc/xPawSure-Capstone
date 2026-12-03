@@ -108,6 +108,17 @@ The owner captures or selects exactly one photo of their dog's skin condition.
 The app prepares one 512 px JPEG and sends it first to the backend
 image-validation gate.
 
+The in-app camera shows live, advisory guidance while the owner frames the
+photo. A lightweight on-device heuristic analyzes throttled preview stills
+(downscaled to 96×96 luma) for lighting, sharpness, and centered detail
+coverage, then displays one of: move closer, getting closer, good distance,
+move slightly farther away, hold steady, point at the affected area, or improve
+lighting. This is not a trained detector and it never uploads frames or calls
+the backend. Guidance never blocks the shutter, never marks a photo valid, and
+does not change the single-image validation gate. Temporary guidance captures
+are deleted after each analysis; only the owner's final photo proceeds through
+the existing 512 px preprocessing, Anthropic gate, and TensorFlow.js classifier.
+
 Backend image validation (Anthropic):
 
 - Runs before the on-device classifier

@@ -22,6 +22,7 @@ import { usePets } from '../../../../features/pet/hooks/usePets'
 import type { ScreeningResult } from '../../../../ai/types/ai.types'
 import { analyzeScreeningImage } from '../../../../src/services/screening'
 import { isClaudeValidationApproved } from '../../../../features/screening/comparison'
+import CameraGuidanceModal from '../../../../features/screening/camera/CameraGuidanceModal'
 import { classifyReviewOutcome } from '../../../../features/screening/reviewOutcome'
 import type { ClaudeAnalysisResponse } from '../../../../features/screening/types'
 import { useAIScreening } from '../../../../ai/hooks/useAIScreening'
@@ -56,6 +57,7 @@ export default function CaptureScreen() {
 
   const [selectedPetId, setSelectedPetId] = useState<string | null>(null)
   const [imageUri, setImageUri] = useState<string | null>(null)
+  const [cameraOpen, setCameraOpen] = useState(false)
   const [pickerLoading, setPickerLoading] = useState(false)
   const [analysisPhase, setAnalysisPhase] = useState<AnalysisPhase>('idle')
   const screeningRunRef = useRef(false)
@@ -131,20 +133,15 @@ export default function CaptureScreen() {
     }
   }
 
-  const handleTakePhoto = async () => {
-    const perm = await ImagePicker.requestCameraPermissionsAsync()
-    if (!perm.granted) return
+  const handleTakePhoto = () => {
+    setCameraOpen(true)
+  }
 
+  const handleCameraCapture = async (uri: string) => {
+    setCameraOpen(false)
     setPickerLoading(true)
     try {
-      const result = await ImagePicker.launchCameraAsync({
-        allowsEditing: true,
-        quality: 1,
-        exif: false,
-      })
-      if (!result.canceled && result.assets[0]) {
-        await prepareSelectedImage(result.assets[0].uri)
-      }
+      await prepareSelectedImage(uri)
     } finally {
       setPickerLoading(false)
     }
@@ -475,6 +472,16 @@ export default function CaptureScreen() {
           )}
         </Pressable>
       </ScrollView>
+
+      {cameraOpen ? (
+        <CameraGuidanceModal
+          onCapture={(uri) => {
+            void handleCameraCapture(uri)
+          }}
+          onClose={() => setCameraOpen(false)}
+          petName={selectedPet?.name}
+        />
+      ) : null}
 
       <Modal visible={isBusy} transparent animationType="fade" statusBarTranslucent>
         <View style={styles.overlay}>
