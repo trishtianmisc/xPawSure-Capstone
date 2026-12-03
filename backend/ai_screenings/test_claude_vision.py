@@ -13,9 +13,11 @@ from rest_framework import status
 
 from ai_screenings.claude_service import (
     FINDINGS_TOOL,
+    SCREENING_MESSAGES,
     TOOL_NAME,
     ClaudeVisionOutcome,
     ClaudeVisionService,
+    MalformedClaudeResponse,
     _normalize_result,
 )
 from ai_screenings.claude_token import ClaudeTokenError, issue_claude_token, read_claude_token
@@ -50,6 +52,8 @@ def tool_input(**overrides):
     data = {
         'image_suitability': 'SUITABLE',
         'screening_eligibility': 'ELIGIBLE',
+        'dog_present': True,
+        'skin_area_visible': True,
         'visible_features': ['Red patches', 'Thinning hair around the muzzle'],
         'image_quality': {
             'adequate': True,
@@ -264,8 +268,9 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
 
     def test_non_eligible_gate_statuses_are_normalized(self):
         cases = (
-            ('POOR_QUALITY', False, 'UNCLEAR', True, 'too blurred'),
-            ('NOT_DOG_SKIN', True, 'UNCLEAR', True, 'does not appear to show dog skin'),
+            ('POOR_QUALITY', False, 'UNCLEAR', True, 'too blurry or dark'),
+            ('NOT_DOG_SKIN', True, 'UNCLEAR', True, 'No dog detected'),
+            ('SKIN_NOT_VISIBLE', True, 'UNCLEAR', True, 'too far away'),
             ('NO_VISIBLE_LESIONS', True, 'UNCLEAR', True, 'skin appears healthy'),
             ('WOUND_OR_INJURY', True, 'OTHER', False, 'wound or injury'),
             ('UNCERTAIN', True, 'UNCLEAR', True, 'could not be confidently assessed'),
@@ -294,6 +299,107 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
                     self.assertNotIn('healthy', normalized['screening_message'].lower())
                 for feature in normalized['visible_features']:
                     self.assertIsInstance(feature, str)
+
+    def test_suitable_without_dog_is_downgraded_to_not_dog_skin(self):
+        # Whatever Claude claims, a photo without a dog can never stay SUITABLE.
+        normalized = _normalize_result(tool_input(dog_present=False))
+        self.assertEqual(normalized['image_suitability'], 'NOT_DOG_SKIN')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertEqual(
+            normalized['condition_assessment']['closest_match'], 'UNCLEAR',
+        )
+        self.assertTrue(normalized['condition_assessment']['unclear'])
+        self.assertEqual(
+            normalized['condition_assessment']['other_possibilities'], [],
+        )
+        self.assertIn('No dog detected', normalized['screening_message'])
+
+    def test_suitable_without_visible_skin_is_downgraded(self):
+        normalized = _normalize_result(tool_input(skin_area_visible=False))
+        self.assertEqual(normalized['image_suitability'], 'SKIN_NOT_VISIBLE')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertIn('too far away', normalized['screening_message'])
+
+    def test_missing_dog_fact_fails_closed(self):
+        data = tool_input()
+        del data['dog_present']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_missing_skin_visibility_fact_fails_closed(self):
+        data = tool_input()
+        del data['skin_area_visible']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_boolean_dog_facts_fail_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(dog_present='yes'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(skin_area_visible=None))
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_facts_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['dog_present']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    def test_screening_messages_match_the_spec_reasons(self):
+        self.assertEqual(
+            SCREENING_MESSAGES['SUITABLE'],
+            'Dog detected and affected skin area is sufficiently visible.',
+        )
+        self.assertEqual(
+            SCREENING_MESSAGES['NOT_DOG_SKIN'],
+            'No dog detected. Please upload a photo of your dog.',
+        )
+        self.assertEqual(
+            SCREENING_MESSAGES['SKIN_NOT_VISIBLE'],
+            'The dog is too far away or the affected skin area is not clearly '
+            'visible. Move closer to capture the affected area.',
+        )
+        self.assertEqual(
+            SCREENING_MESSAGES['POOR_QUALITY'],
+            'The image is too blurry or dark. Please take another photo with '
+            'better lighting and focus.',
+        )
+
+    def test_findings_tool_requires_dog_and_skin_facts(self):
+        required = FINDINGS_TOOL['input_schema']['required']
+        self.assertIn('dog_present', required)
+        self.assertIn('skin_area_visible', required)
+        properties = FINDINGS_TOOL['input_schema']['properties']
+        self.assertEqual(properties['dog_present']['type'], 'boolean')
+        self.assertEqual(properties['skin_area_visible']['type'], 'boolean')
+        self.assertIn(
+            'SKIN_NOT_VISIBLE', properties['image_suitability']['enum'],
+        )
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_prompt_enforces_ordered_dog_skin_framing_quality_gates(self, mock_post):
+        mock_post.return_value = FakeAnthropicResponse()
+        ClaudeVisionService.analyze(self.image)
+        payload = mock_post.call_args.kwargs['json']
+        prompt_text = (
+            payload['system'] + ' '
+            + payload['messages'][0]['content'][1]['text']
+        )
+        for phrase in (
+            'rooms, floors, furniture',
+            'too far away',
+            'lighting, focus',
+            'dog_present',
+            'skin_area_visible',
+            'NOT_DOG_SKIN',
+            'SKIN_NOT_VISIBLE',
+            'POOR_QUALITY',
+        ):
+            self.assertIn(phrase, prompt_text)
 
     @override_settings(ANTHROPIC_API_KEY='secret-test-key')
     @patch('ai_screenings.claude_service.requests.post')
@@ -535,7 +641,7 @@ class OwnerVisionAnalysisEndpointTests(OwnerScreeningBase):
         self.assertEqual(
             response.data['result']['screening_eligibility'], 'NOT_ELIGIBLE',
         )
-        self.assertIn('too blurred', response.data['result']['screening_message'])
+        self.assertIn('too blurry or dark', response.data['result']['screening_message'])
         self.assertTrue(response.data['token'])
 
     @patch('ai_screenings.views_owner.ClaudeVisionService.analyze')
@@ -767,6 +873,7 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
         cases = (
             ('POOR_QUALITY', False, 'UNCLEAR', True),
             ('NOT_DOG_SKIN', True, 'UNCLEAR', True),
+            ('SKIN_NOT_VISIBLE', True, 'UNCLEAR', True),
             ('NO_VISIBLE_LESIONS', True, 'UNCLEAR', True),
             ('WOUND_OR_INJURY', True, 'OTHER', False),
             ('UNCERTAIN', True, 'UNCLEAR', True),

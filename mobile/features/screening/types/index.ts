@@ -16,6 +16,7 @@ export type ClaudeImageSuitability =
   | 'SUITABLE'
   | 'POOR_QUALITY'
   | 'NOT_DOG_SKIN'
+  | 'SKIN_NOT_VISIBLE'
   | 'NO_VISIBLE_LESIONS'
   | 'WOUND_OR_INJURY'
   | 'UNCERTAIN'
@@ -49,6 +50,8 @@ export interface ClaudeFindings {
   image_suitability: ClaudeImageSuitability
   screening_eligibility: ScreeningEligibility
   screening_message: string
+  dog_present: boolean
+  skin_area_visible: boolean
   visible_features: string[]
   image_quality: ClaudeImageQuality
   condition_assessment: ClaudeConditionAssessment

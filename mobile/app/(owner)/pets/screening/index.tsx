@@ -112,6 +112,7 @@ const IMAGE_SUITABILITY_VALUES = new Set<string>([
   'SUITABLE',
   'POOR_QUALITY',
   'NOT_DOG_SKIN',
+  'SKIN_NOT_VISIBLE',
   'NO_VISIBLE_LESIONS',
   'WOUND_OR_INJURY',
   'UNCERTAIN',
@@ -297,20 +298,14 @@ export default function CaptureScreen() {
 
     const outcome = classifyReviewOutcome(response.status, !!response.result)
 
-    // Timeout / rate limit / provider errors: this photo cannot be used.
+    // Timeout / rate limit / provider errors / review backend not configured:
+    // no gate exists, so this photo cannot be used for screening.
     if (outcome === 'abort') {
       applyValidation(index, uri, {
         status: 'invalid',
         message:
           response.detail || 'The photo could not be validated. Replace this photo to try again.',
       })
-      return
-    }
-
-    // Backend has no review key: no gate exists, so the photo stays eligible
-    // for on-device analysis; saving stays disabled later (no token).
-    if (outcome === 'preview-only') {
-      applyValidation(index, uri, { status: 'valid', response, message: null })
       return
     }
 
@@ -323,6 +318,8 @@ export default function CaptureScreen() {
       !SCREENING_ELIGIBILITY_VALUES.has(gate.screening_eligibility) ||
       typeof gate.screening_message !== 'string' ||
       !gate.screening_message.trim() ||
+      typeof gate.dog_present !== 'boolean' ||
+      typeof gate.skin_area_visible !== 'boolean' ||
       !Array.isArray(gate.visible_features) ||
       !gate.image_quality ||
       typeof gate.image_quality.adequate !== 'boolean' ||

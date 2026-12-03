@@ -34,6 +34,8 @@ function claudeWith(
           image_suitability: suitability,
           screening_eligibility: eligibility,
           screening_message: 'The photo is clear enough for screening.',
+          dog_present: true,
+          skin_area_visible: true,
           visible_features: ['redness'],
           image_quality: { adequate: true, observations: ['clear enough to review'] },
           condition_assessment: {

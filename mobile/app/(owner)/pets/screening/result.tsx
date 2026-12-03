@@ -62,7 +62,12 @@ const GATE_META: Record<
   NOT_DOG_SKIN: {
     color: '#E67E22',
     icon: 'image-off-outline',
-    title: 'Not a Skin Image',
+    title: 'No Dog Detected',
+  },
+  SKIN_NOT_VISIBLE: {
+    color: '#E67E22',
+    icon: 'image-off-outline',
+    title: 'Skin Area Not Visible',
   },
   NO_VISIBLE_LESIONS: {
     color: '#27AE60',
@@ -277,10 +282,8 @@ export default function ResultScreen() {
   const [savedId, setSavedId] = useState<string | null>(null)
 
   const claudeResponse = useMemo(() => parseClaude(params.claude), [params.claude])
-  // Backend had no review key: classifier output is preview-only and must
-  // never be savable. canBook already enforces this (no claude token), the
-  // banner makes the limitation visible.
-  const reviewNotConfigured = claudeResponse?.status === 'NOT_CONFIGURED'
+  // NOT_CONFIGURED is rejected while collecting photos, so no preview-only
+  // result can ever reach this screen; canBook also requires a claude token.
   const gateFindings = classifierSkipped ? claudeResponse?.result ?? null : null
   const gateMeta = gateFindings ? GATE_META[gateFindings.image_suitability] : null
   const sorted = useMemo(
@@ -420,18 +423,6 @@ export default function ResultScreen() {
             </Text>
           </View>
         </View>
-
-        {reviewNotConfigured && (
-          <View
-            accessibilityRole="alert"
-            style={[styles.infoCard, { backgroundColor: '#F39C1218', borderColor: '#F39C1240', borderWidth: 1 }]}
-          >
-            <MaterialCommunityIcons color="#F39C12" name="alert-circle-outline" size={16} />
-            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
-              Backend image review not configured — this result is a preview and cannot be saved.
-            </Text>
-          </View>
-        )}
 
         {classifierSkipped && gateFindings && gateMeta && (
           <>

@@ -26,6 +26,7 @@ IMAGE_SUITABILITY_STATUSES = (
     'SUITABLE',
     'POOR_QUALITY',
     'NOT_DOG_SKIN',
+    'SKIN_NOT_VISIBLE',
     'NO_VISIBLE_LESIONS',
     'WOUND_OR_INJURY',
     'UNCERTAIN',
@@ -38,16 +39,18 @@ SCREENING_ELIGIBILITY_NOT_ELIGIBLE = 'NOT_ELIGIBLE'
 
 SCREENING_MESSAGES = {
     'SUITABLE': (
-        'The photo is clear enough and shows a pattern that can be assessed by '
-        'the on-device screening model.'
+        'Dog detected and affected skin area is sufficiently visible.'
     ),
     'POOR_QUALITY': (
-        'The photo is too blurred or poorly lit for screening. Please upload a '
-        'clearer, well-lit photo.'
+        'The image is too blurry or dark. Please take another photo with '
+        'better lighting and focus.'
     ),
     'NOT_DOG_SKIN': (
-        "This does not appear to show dog skin. Please upload a close-up photo "
-        "of your dog's affected skin."
+        'No dog detected. Please upload a photo of your dog.'
+    ),
+    'SKIN_NOT_VISIBLE': (
+        'The dog is too far away or the affected skin area is not clearly '
+        'visible. Move closer to capture the affected area.'
     ),
     'NO_VISIBLE_LESIONS': (
         'The skin appears healthy in this photo, with no obvious signs of the skin '
@@ -95,7 +98,18 @@ SYSTEM_PROMPT = (
     'You are a veterinary image-triage assistant supporting pet owners. '
     'You are not a veterinarian. Your first task is to decide whether the '
     'photograph is suitable for canine skin disease screening and whether it '
-    'may proceed to the on-device classifier. Do not diagnose or confirm a '
+    'may proceed to the on-device classifier. Evaluate every photograph in '
+    'this strict order: (1) a dog must be recognizable in the image - photos '
+    'of rooms, floors, furniture, people, objects, scenery, or any other '
+    'non-dog subject are never suitable; (2) the dog\u2019s skin, fur, or '
+    'affected body area must be sufficiently visible and close enough to '
+    'evaluate - a dog that is too far away, too small in the frame, or whose '
+    'affected area cannot be seen is not suitable; (3) the lighting, focus, '
+    'and resolution must be adequate to assess that area; (4) only after all '
+    'three checks pass may you decide whether the visible pattern could be '
+    'one of the supported canine skin conditions. Set dog_present and '
+    'skin_area_visible honestly from what is visibly supported by the '
+    'photograph. Do not diagnose or confirm a '
     'disease, do not state a definitive condition, and do not provide '
     'confidence percentages, numeric probabilities, or certainty claims. '
     'Describe only features that are visibly supported by the photograph. Do '
@@ -109,14 +123,22 @@ SYSTEM_PROMPT = (
 
 USER_PROMPT = (
     'Review this single photograph for canine skin disease screening. First '
-    'choose image_suitability and screening_eligibility. Use SUITABLE and '
-    'ELIGIBLE only when the photo is clear enough and shows a pattern that '
-    'could be one of the supported canine skin conditions. Use POOR_QUALITY '
-    'for blurred or poorly lit photos. Use NOT_DOG_SKIN when the photo does not '
-    'contain a dog or no canine skin is visible. Use NO_VISIBLE_LESIONS only '
-    'when canine skin is clearly visible and appears normal, with no wound, '
-    'cut, injury, or visible lesion. A wound, cut, or injury is not healthy '
-    'skin and must use WOUND_OR_INJURY. Use UNCERTAIN when the image cannot be '
+    'set dog_present: true only when a dog is recognizable in the image; set '
+    'it false for rooms, floors, furniture, people, objects, scenery, or any '
+    'image without a dog. When dog_present is false the image is never '
+    'suitable: use NOT_DOG_SKIN. When a dog is present, set '
+    'skin_area_visible: true only when the dog\u2019s skin, fur, or affected '
+    'body area is sufficiently visible and close enough to evaluate; set it '
+    'false when the dog is too far away, too small in the frame, or the '
+    'affected area cannot be seen. When skin_area_visible is false, use '
+    'SKIN_NOT_VISIBLE. Then check image quality: use POOR_QUALITY for '
+    'blurry or poorly lit photos. Choose SUITABLE and ELIGIBLE only when a '
+    'dog with a sufficiently visible skin or fur area is shown clearly '
+    'enough that the visible pattern could be one of the supported canine '
+    'skin conditions. Use NO_VISIBLE_LESIONS only when canine skin is '
+    'clearly visible and appears normal, with no wound, cut, injury, or '
+    'visible lesion. A wound, cut, or injury is not healthy skin and must '
+    'use WOUND_OR_INJURY. Use UNCERTAIN when the image cannot be '
     'confidently assessed. All non-SUITABLE '
     'choices must be NOT_ELIGIBLE. For non-eligible photos, set '
     'comparison_label to UNCLEAR, except use OTHER for a wound or injury, and '
@@ -148,6 +170,8 @@ FINDINGS_TOOL = {
         'required': [
             'image_suitability',
             'screening_eligibility',
+            'dog_present',
+            'skin_area_visible',
             'visible_features',
             'image_quality',
             'comparison_label',
@@ -162,9 +186,12 @@ FINDINGS_TOOL = {
                 'enum': list(IMAGE_SUITABILITY_STATUSES),
                 'description': (
                     'Whether the photo is suitable for canine skin disease '
-                    'screening. Use SUITABLE only when the image is adequate and '
-                    'shows a pattern that could be one of the supported conditions. '
-                    'Use NOT_DOG_SKIN when no dog or no canine skin is visible. Use '
+                    'screening. Use SUITABLE only when a dog with a sufficiently '
+                    'visible skin or fur area is shown clearly and the image is '
+                    'adequate. Use NOT_DOG_SKIN when no dog is recognizable (rooms, '
+                    'floors, furniture, people, objects, scenery). Use '
+                    'SKIN_NOT_VISIBLE when the dog is too far away or the affected '
+                    'skin area is not clearly visible. Use '
                     'NO_VISIBLE_LESIONS only when canine skin is clearly visible and '
                     'appears normal, with no wound, cut, injury, or lesion. Use '
                     'WOUND_OR_INJURY for a wound, cut, or injury; never describe a '
@@ -178,6 +205,23 @@ FINDINGS_TOOL = {
                     'ELIGIBLE only when image_suitability is SUITABLE. Every other '
                     'suitability status must be NOT_ELIGIBLE so the on-device '
                     'classifier does not run.'
+                ),
+            },
+            'dog_present': {
+                'type': 'boolean',
+                'description': (
+                    'True only when a dog is recognizable in the photograph. Set '
+                    'false for rooms, floors, furniture, people, objects, scenery, '
+                    'or any image without a dog.'
+                ),
+            },
+            'skin_area_visible': {
+                'type': 'boolean',
+                'description': (
+                    'True only when the dog\u2019s skin, fur, or affected body area '
+                    'is sufficiently visible and close enough to evaluate. Set false '
+                    'when the dog is too far away, too small in the frame, or the '
+                    'affected area cannot be seen. Ignored when dog_present is false.'
                 ),
             },
             'visible_features': {
@@ -328,6 +372,27 @@ def _normalize_result(tool_input: dict) -> dict:
         tool_input.get('screening_eligibility'), 'screening_eligibility',
         SCREENING_ELIGIBILITY_STATUSES,
     )
+
+    dog_present = tool_input.get('dog_present')
+    if not isinstance(dog_present, bool):
+        raise MalformedClaudeResponse('dog_present must be a boolean.')
+    skin_area_visible = tool_input.get('skin_area_visible')
+    if not isinstance(skin_area_visible, bool):
+        raise MalformedClaudeResponse('skin_area_visible must be a boolean.')
+
+    # Fail-closed downgrade (only ever downgrades): a photo without a dog,
+    # or whose skin/fur area is not sufficiently visible, can never remain
+    # SUITABLE no matter what Claude claimed for image_suitability.
+    if not dog_present:
+        image_suitability = 'NOT_DOG_SKIN'
+        screening_eligibility = SCREENING_ELIGIBILITY_NOT_ELIGIBLE
+    elif (
+        not skin_area_visible
+        and image_suitability == IMAGE_SUITABILITY_SUITABLE
+    ):
+        image_suitability = 'SKIN_NOT_VISIBLE'
+        screening_eligibility = SCREENING_ELIGIBILITY_NOT_ELIGIBLE
+
     expected_eligibility = (
         SCREENING_ELIGIBILITY_ELIGIBLE
         if image_suitability == IMAGE_SUITABILITY_SUITABLE
@@ -366,9 +431,20 @@ def _normalize_result(tool_input: dict) -> dict:
         raise MalformedClaudeResponse('unclear must be a boolean.')
     if closest_match == 'UNCLEAR':
         unclear = True
+    if not dog_present:
+        # Nothing can be compared without a dog in the frame.
+        closest_match = 'UNCLEAR'
+        other_possibilities = []
+        unclear = True
     rationale = _text(tool_input.get('rationale'), 'rationale')
 
     if image_suitability == IMAGE_SUITABILITY_SUITABLE:
+        if not dog_present or not skin_area_visible:
+            # Unreachable after the downgrade above; guards future refactors
+            # so a SUITABLE result can never escape without both facts.
+            raise MalformedClaudeResponse(
+                'A SUITABLE image must show a dog with a visible skin area.',
+            )
         if not adequate:
             raise MalformedClaudeResponse(
                 'A SUITABLE image must have adequate image quality.',
@@ -394,6 +470,8 @@ def _normalize_result(tool_input: dict) -> dict:
         'image_suitability': image_suitability,
         'screening_eligibility': screening_eligibility,
         'screening_message': SCREENING_MESSAGES[image_suitability],
+        'dog_present': dog_present,
+        'skin_area_visible': skin_area_visible,
         'visible_features': visible_features,
         'image_quality': {
             'adequate': adequate,

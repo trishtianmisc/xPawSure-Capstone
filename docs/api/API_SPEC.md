@@ -2114,7 +2114,9 @@ Response:
         "result": {
           "image_suitability": "SUITABLE",
           "screening_eligibility": "ELIGIBLE",
-          "screening_message": "The photo is clear enough and shows a pattern that can be assessed by the on-device screening model.",
+          "screening_message": "Dog detected and affected skin area is sufficiently visible.",
+          "dog_present": true,
+          "skin_area_visible": true,
           "visible_features": ["Red patches", "Thinning hair around the muzzle"],
           "image_quality": { "adequate": true, "observations": ["..."] },
           "condition_assessment": {
@@ -2316,7 +2318,9 @@ Response `200`:
   "result": {
     "image_suitability": "POOR_QUALITY",
     "screening_eligibility": "NOT_ELIGIBLE",
-    "screening_message": "The photo is too blurred or poorly lit for screening. Please upload a clearer, well-lit photo.",
+    "screening_message": "The image is too blurry or dark. Please take another photo with better lighting and focus.",
+    "dog_present": true,
+    "skin_area_visible": true,
     "visible_features": ["The image is blurred"],
     "image_quality": { "adequate": false, "observations": ["..."] },
     "condition_assessment": {
@@ -2333,14 +2337,28 @@ Response `200`:
 
 `image_suitability` values:
 
-- `SUITABLE` (clear enough and potentially a supported canine skin disease)
-- `POOR_QUALITY` (blurred or poorly lit)
-- `NOT_DOG_SKIN` (no dog or no canine skin is visible; shown as `Not a Skin Image`)
+- `SUITABLE` (a dog is present with a sufficiently visible skin/fur area and
+  the photo is clear enough to assess a supported canine skin disease)
+- `POOR_QUALITY` (the image is too blurry or dark; shown as
+  `Photo Not Clear Enough`)
+- `NOT_DOG_SKIN` (no dog detected in the photo; shown as `No Dog Detected`)
+- `SKIN_NOT_VISIBLE` (the dog is too far away or the affected skin area is
+  not clearly visible; shown as `Skin Area Not Visible`)
 - `NO_VISIBLE_LESIONS` (canine skin is visible and appears normal; shown as
   `Skin Appears Healthy` with a does-not-rule-out-disease caveat)
 - `WOUND_OR_INJURY` (more consistent with a wound or injury; shown as
   `Possible Wound or Injury`, never as healthy skin)
 - `UNCERTAIN` (cannot be confidently assessed)
+
+The review is a fail-closed gate: the backend cross-checks the structured
+`dog_present` and `skin_area_visible` facts against the claimed suitability
+and downgrades any inconsistent `SUITABLE` result (`dog_present: false` →
+`NOT_DOG_SKIN`, `skin_area_visible: false` → `SKIN_NOT_VISIBLE`, both
+`NOT_ELIGIBLE`). A response missing either fact is rejected as
+`MALFORMED_RESPONSE`. Every failure status (`NOT_CONFIGURED`, `TIMEOUT`,
+`RATE_LIMITED`, `QUOTA_EXHAUSTED`, `MALFORMED_RESPONSE`, `PROVIDER_ERROR`)
+marks the photo invalid in the mobile app — a photo is never auto-Valid
+without a `SUITABLE` + `ELIGIBLE` review.
 
 Only `SUITABLE` may pair with `screening_eligibility: "ELIGIBLE"`. Every other
 suitability value is `NOT_ELIGIBLE`; the mobile app must not run the classifier

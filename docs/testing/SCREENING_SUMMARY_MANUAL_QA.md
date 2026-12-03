@@ -31,7 +31,7 @@ Run from `mobile/`:
 | Command | Result |
 | --- | --- |
 | `npx tsc --noEmit` | PASS — exit 0, no diagnostics |
-| `npm test` (test:screening + test:appointment + test:payment) | PASS — 47 tests, 0 failures (37 screening incl. `careGuidelines.test.ts` for guideline selection/isolation and details-screen cross-analysis/review removal, `savePayload.test.ts` with its `symptom_answers` cases, 6 appointment, 4 payment) |
+| `npm test` (test:screening + test:appointment + test:payment + test:records + test:pet + test:datetime) | PASS — 190 tests, 0 failures (screening includes `careGuidelines.test.ts`, `savePayload.test.ts`, `runGate.test.ts`, `frameAnalysis.test.ts`, `cameraGuidance.test.ts`, `comparison.test.ts`, `reviewOutcome.test.ts` — NOT_CONFIGURED aborts, never preview-only) |
 | `npm run test:bayesian` | PASS — `Bayesian refinement tests passed` (retained library) |
 | `npm run test:adaptive` | PASS — `Adaptive questionnaire tests passed` |
 | `npm run test:summary` | PASS — `summary logic tests passed` (retained library) |
@@ -40,7 +40,7 @@ From `backend/`:
 
 | Command | Result |
 | --- | --- |
-| `python manage.py test ai_screenings` | PASS — 75 tests, 0 failures, run 2026-10-28 against a test database built from this working tree (`Ran 75 tests in 477.429s` → `OK`); includes `SymptomAnswersTests` (12 tests: JSON-body and multipart round-trip, validation limits with exact error messages, AI-field integrity, owner isolation). Note: an earlier run against the team's shared Supabase `test_postgres` showed 61/63 — the 2 `VerdictComparisonTests` failures were schema drift, not code: that database carries migration `consultations/0003_consultation_follow_up` (NOT NULL `CON_FOLLOW_UP_REQUIRED`) which exists in no branch or commit of this repository. The shared database and git history need to be reconciled by the team. |
+| `python manage.py test ai_screenings` | PASS — 106 tests, 0 failures, run 2026-12-02 against a test database built from this working tree (`Ran 106 tests in 156.717s` → `OK`); includes `SymptomAnswersTests` (12 tests), multi-image contract tests, and strict-gate tests (SUITABLE downgraded to `NOT_DOG_SKIN`/`SKIN_NOT_VISIBLE` when the `dog_present`/`skin_area_visible` facts disagree, missing/non-boolean facts → `MALFORMED_RESPONSE`, prompt hard-gate phrases, exact spec screening messages). Note: an earlier run against the team's shared Supabase `test_postgres` showed 61/63 — the 2 `VerdictComparisonTests` failures were schema drift, not code: that database carries migration `consultations/0003_consultation_follow_up` (NOT NULL `CON_FOLLOW_UP_REQUIRED`) which exists in no branch or commit of this repository. The shared database and git history need to be reconciled by the team. |
 
 Jest and React Native Testing Library are not configured, so there are no component tests for the capture screen, result cards, camera flow, or screen layout.
 
@@ -48,7 +48,7 @@ Jest and React Native Testing Library are not configured, so there are no compon
 
 1. From `mobile/`, launch the project's normal Expo development setup on a device with camera and photo-library access.
 2. Sign in as an owner with at least one pet.
-3. Backend access is required for the image-validation review and the save-and-book path. Real review calls need a valid `ANTHROPIC_API_KEY` in the backend `.env`; without it, photos report `NOT_CONFIGURED` and the app shows a preview-only screening: the on-device classifier runs, the result page displays a warning banner, and saving and booking stay disabled. Other review failures (timeout, rate limit, provider error) still abort the screening.
+3. Backend access is required for the image-validation review and the save-and-book path. Real review calls need a valid `ANTHROPIC_API_KEY` in the backend `.env`; without it, photos report `NOT_CONFIGURED` and every photo is marked Invalid — there is no preview-only screening, the on-device classifier never runs, and saving and booking stay disabled. Other review failures (timeout, rate limit, malformed response, provider error) also abort the screening.
 4. Keep the backend reachable from the device (`EXPO_PUBLIC_API_URL` in `mobile/.env` must point at the machine's current LAN IP).
 
 ## Manual Scenarios
@@ -130,6 +130,46 @@ Expected:
 
 Status: NOT TESTED.
 
+### QA-01d — Strict dog/skin image validation (Claude gate)
+
+Priority: High
+
+Steps (one photo per slot; the photo must end up Invalid before the session
+gate allows screening):
+
+1. Photograph a room: walls, floor, furniture, no dog.
+2. Photograph a person or a non-dog animal.
+3. Photograph a dog from far away where the affected skin area is not
+   discernible.
+4. Photograph a dog with visible skin but a blurry image.
+5. Photograph a dog in a very dark/underexposed image.
+6. Photograph a dog close enough that the affected skin area is clearly
+   visible and in focus, well lit.
+7. Add photos until the session has at least 3 Valid photos and run the
+   screening.
+
+Expected:
+
+1. Photo is Invalid with `No dog detected. Please upload a photo of your dog.`
+2. Same as 1 — never Valid, never runs the classifier.
+3. Photo is Invalid with `The dog is too far away or the affected skin area is not clearly visible. Move closer to capture the affected area.`
+4. Photo is Invalid with `The image is too blurry or dark. Please take another photo with better lighting and focus.`
+5. Same as 4.
+6. Photo becomes Valid (chip shows Valid and the counter increments); only now
+   may the classifier run for this photo.
+7. Screening runs on Valid photos only; the create request is accepted because
+   every uploaded photo carries a `SUITABLE` + `ELIGIBLE` token.
+
+Also verify fail-closed behavior:
+
+- With `ANTHROPIC_API_KEY` removed (status `NOT_CONFIGURED`), every photo is
+  Invalid — there is no preview-only path, the classifier never runs, and
+  nothing can be saved or booked.
+- A malformed/missing review response (timeout, rate limit, provider error)
+  also marks the photo Invalid with a replace-this-photo message.
+
+Status: NOT TESTED.
+
 ### QA-02 — Gate rejection shows validation result with no prediction
 
 Priority: High
@@ -141,7 +181,7 @@ Steps:
 
 Expected:
 
-- The result shows the `IMAGE VALIDATION` card with the owner-facing gate message (for example `Not a Skin Image` or `Photo Not Clear Enough`).
+- The result shows the `IMAGE VALIDATION` card with the owner-facing gate message (for example `No Dog Detected`, `Skin Area Not Visible`, or `Photo Not Clear Enough`).
 - No disease prediction, confidence, Top-3 list, or questionnaire appears.
 - The screen states that no on-device disease prediction was produced.
 - Save and Book are absent; nothing is sent to `POST /api/owner/screenings/`.

@@ -415,12 +415,21 @@ calls per session). That endpoint:
 
 The gate distinguishes these owner-facing outcomes:
 
-- `NOT_DOG_SKIN` → `Not a Skin Image`
+- `NOT_DOG_SKIN` → `No Dog Detected`
+- `SKIN_NOT_VISIBLE` → `Skin Area Not Visible`
 - `NO_VISIBLE_LESIONS` → `Skin Appears Healthy` (with a caveat that this does
   not rule out disease)
 - `WOUND_OR_INJURY` → `Possible Wound or Injury` (never described as healthy)
 - `POOR_QUALITY` → `Photo Not Clear Enough`
 - `UNCERTAIN` → `Unable to Assess`
+
+The review is fail-closed. The prompts require an ordered check — dog present,
+skin area visible, framing, quality — and the backend independently cross-checks
+the structured `dog_present` / `skin_area_visible` facts, downgrading any
+inconsistent `SUITABLE` claim and rejecting missing facts as
+`MALFORMED_RESPONSE`. A photo becomes Valid only on a `SUITABLE` + `ELIGIBLE`
+result; `NOT_CONFIGURED` and every other failure status reject the photo, so
+the classifier never runs and nothing is saved without the gate.
 
 None of these outcomes runs the classifier or displays a disease prediction.
 
