@@ -1,4 +1,4 @@
-import { type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import { Button, Card } from '../../../components/ui'
@@ -13,11 +13,12 @@ import { useClinicSettings } from '../../clinic-profile/hooks/useClinicSettings'
 import { AppointmentStatusBadge } from '../components/AppointmentStatusBadge'
 import { DetailLoadError } from '../components/DetailLoadError'
 import { PageHero } from '../components/PageHero'
-import { usePetDetail, usePetHistory } from '../hooks/usePets'
+import { usePetDetail, usePetHistory, useRemindVaccination } from '../hooks/usePets'
 import type {
   AppointmentHistoryItem,
   PetDetail,
   PetHistory,
+  VaccinationRecord,
 } from '../types/receptionist.types'
 
 const ICONS = {
@@ -73,8 +74,17 @@ function initial(name: string): string {
   return name.trim()[0]?.toUpperCase() ?? '?'
 }
 
-function dueBadge(nextDue: string | null): { label: string; className: string } | null {
+function dueBadge(
+  dueStatus: VaccinationRecord['due_status'],
+  nextDue: string | null,
+): { label: string; className: string } | null {
   if (!nextDue) return null
+  if (dueStatus === 'DUE_SOON') {
+    return { label: 'Due soon', className: 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400' }
+  }
+  if (dueStatus === 'OVERDUE') {
+    return { label: 'Overdue', className: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400' }
+  }
   const due = new Date(nextDue)
   if (Number.isNaN(due.getTime())) return null
   const today = new Date()
@@ -82,9 +92,6 @@ function dueBadge(nextDue: string | null): { label: string; className: string } 
   const days = Math.round((due.getTime() - today.getTime()) / 86_400_000)
   if (days < 0) {
     return { label: 'Overdue', className: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400' }
-  }
-  if (days <= 30) {
-    return { label: 'Due soon', className: 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400' }
   }
   return { label: 'Up to date', className: 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400' }
 }
@@ -292,6 +299,8 @@ function VaccinationHistory({
   timeZone: string
 }) {
   const records = history.vaccinations
+  const remind = useRemindVaccination()
+  const [sentIds, setSentIds] = useState<string[]>([])
 
   return (
     <Card padding="sm">
@@ -311,11 +320,16 @@ function VaccinationHistory({
                 <th className={TH_CLASSES}>Given on</th>
                 <th className={TH_CLASSES}>Next due</th>
                 <th className={`${TH_CLASSES} hidden md:table-cell`}>Given by</th>
+                <th className={TH_CLASSES}>Reminder</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-stone-100 dark:divide-stone-700">
               {records.map((vac) => {
-                const badge = vac.is_latest_in_series ? dueBadge(vac.next_due) : null
+                const badge = vac.is_latest_in_series
+                  ? dueBadge(vac.due_status, vac.next_due)
+                  : null
+                const sent = vac.owner_reminded || sentIds.includes(vac.id)
+                const reminding = remind.isPending && remind.variables?.vacId === vac.id
                 return (
                   <tr className={ROW_CLASSES} key={vac.id}>
                     <td className="px-4 py-3.5">
@@ -351,6 +365,38 @@ function VaccinationHistory({
                     </td>
                     <td className="hidden px-4 py-3.5 text-stone-600 md:table-cell dark:text-stone-300">
                       {vac.veterinarian ?? '-'}
+                    </td>
+                    <td className="px-4 py-3.5">
+                      {vac.due_status ? (
+                        sent ? (
+                          <span className="inline-flex items-center gap-1 rounded-lg bg-stone-100 px-2.5 py-1 text-xs font-semibold text-stone-500 dark:bg-stone-800 dark:text-stone-400">
+                            Sent ✓
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={reminding}
+                            onClick={() =>
+                              remind.mutate(
+                                { vacId: vac.id },
+                                {
+                                  onSuccess: () =>
+                                    setSentIds((current) =>
+                                      current.includes(vac.id)
+                                        ? current
+                                        : [...current, vac.id],
+                                    ),
+                                },
+                              )
+                            }
+                            className="rounded-lg border border-amber-300 px-2.5 py-1 text-xs font-semibold text-amber-800 hover:bg-amber-50 disabled:opacity-60 dark:border-amber-700 dark:text-amber-300 dark:hover:bg-amber-900/20"
+                          >
+                            {reminding ? 'Sending…' : 'Remind owner'}
+                          </button>
+                        )
+                      ) : (
+                        <span className="text-xs text-stone-400 dark:text-stone-500">-</span>
+                      )}
                     </td>
                   </tr>
                 )

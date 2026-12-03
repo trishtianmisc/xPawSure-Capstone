@@ -133,6 +133,69 @@ class NotificationService:
                     )
 
     @staticmethod
+    def ensure_vaccination_reminders(user_id):
+        """Create idempotent in-app vaccination reminders for an owner.
+
+        Runs under an owner row lock so concurrent bell reads (list +
+        unread-count) cannot create duplicates. Latest dose per series
+        only; stages use the clinic-local (Asia/Manila) calendar day;
+        each stage is sent once per vaccination, so a Due soon notice
+        does not block the later Overdue one. Messages carry absolute
+        dates, so a renewed due date naturally produces a new notice.
+        """
+        from vaccinations.models import VaccinationRecord
+        from vaccinations.services import (
+            VaccinationService,
+            vaccination_due_status,
+            vaccination_reminder_message,
+            vaccination_reminder_title,
+        )
+
+        with transaction.atomic():
+            user = User.objects.select_for_update().get(usr_id=user_id)
+            if user.usr_role != UserRole.OWNER:
+                return
+
+            records = list(
+                VaccinationRecord.objects.filter(
+                    pet_id__own_id__usr_id_id=user_id,
+                ).select_related('pet_id')
+            )
+            latest = VaccinationService.latest_by_series(records)
+
+            for record in latest:
+                stage = vaccination_due_status(record.vac_next_due)
+                if stage is None:
+                    continue
+
+                title = vaccination_reminder_title(stage)
+                message = vaccination_reminder_message(
+                    record.pet_id.pet_name,
+                    record.vac_name,
+                    record.vac_next_due,
+                )
+
+                exists = Notification.objects.filter(
+                    usr_id_id=user_id,
+                    ntf_type=NotificationType.VACCINATION_REMINDER,
+                    ntf_reference_table='VACCINATION',
+                    ntf_reference_id=record.vac_id,
+                    ntf_title=title,
+                    ntf_message=message,
+                ).exists()
+                if exists:
+                    continue
+
+                NotificationService.create_notification(
+                    user_id=user_id,
+                    title=title,
+                    message=message,
+                    ntf_type=NotificationType.VACCINATION_REMINDER,
+                    ref_table='VACCINATION',
+                    ref_id=record.vac_id,
+                )
+
+    @staticmethod
     def list_notifications(user_id, unread_only=False, page=1, page_size=20):
         qs = Notification.objects.filter(usr_id_id=user_id)
 

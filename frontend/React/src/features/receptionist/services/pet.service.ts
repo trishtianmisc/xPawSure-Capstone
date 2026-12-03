@@ -35,3 +35,10 @@ export async function updatePet(
   const { data } = await http.patch(`/receptionist/pets/${petId}/`, payload)
   return data
 }
+
+export async function remindVaccination(
+  vacId: string,
+): Promise<{ already_sent: boolean; email_sent?: boolean }> {
+  const { data } = await http.post(`/receptionist/vaccinations/${vacId}/remind/`)
+  return data
+}

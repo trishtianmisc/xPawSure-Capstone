@@ -188,6 +188,8 @@ export interface VaccinationRecord {
   notes: string | null
   source: 'VET' | 'OWNER'
   created_at: string
+  due_status: 'DUE_SOON' | 'OVERDUE' | null
+  owner_reminded: boolean
 }
 
 /** Appointment row in a pet's history; deliberately free of clinical data. */
