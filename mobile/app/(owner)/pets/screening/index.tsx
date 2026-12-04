@@ -1026,7 +1026,6 @@ export default function CaptureScreen() {
         )}
       </ScrollView>
 
-      {/* Blocking overlay communicates that photo preparation or screening is in progress. */}
       {/* In-app camera with real-time distance/framing guidance. */}
       <CameraGuidanceModal
         visible={cameraOpen}

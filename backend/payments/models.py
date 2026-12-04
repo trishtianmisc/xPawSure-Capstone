@@ -25,6 +25,12 @@ class PaymentProvider(models.TextChoices):
     CASH = 'CASH', 'Cash'
 
 
+class PaymentKind(models.TextChoices):
+    FULL = 'FULL', 'Full payment'
+    DOWN_PAYMENT = 'DOWN_PAYMENT', 'Down payment'
+    BALANCE = 'BALANCE', 'Remaining balance'
+
+
 class PaymentEventType(models.TextChoices):
     CREATED = 'CREATED', 'Created'
     PAID = 'PAID', 'Paid'
@@ -64,6 +70,10 @@ class Payment(models.Model):
     pay_amount = models.DecimalField(
         max_digits=10, decimal_places=2, db_column='PAY_AMOUNT',
     )
+    pay_kind = models.CharField(
+        max_length=16, choices=PaymentKind.choices, default=PaymentKind.FULL,
+        db_index=True, db_column='PAY_KIND',
+    )
     pay_currency = models.CharField(
         max_length=3, default='PHP', db_column='PAY_CURRENCY',
     )
@@ -91,6 +101,16 @@ class Payment(models.Model):
     )
     pay_failure_reason = models.TextField(
         null=True, blank=True, db_column='PAY_FAILURE_REASON',
+    )
+    pay_refunded_at = models.DateTimeField(
+        null=True, blank=True, db_index=True, db_column='PAY_REFUNDED_AT',
+    )
+    pay_refund_reason = models.TextField(
+        null=True, blank=True, db_column='PAY_REFUND_REASON',
+    )
+    pay_refund_reference = models.CharField(
+        max_length=40, unique=True, null=True, blank=True,
+        db_column='PAY_REFUND_REFERENCE',
     )
     # Snapshot of what was paid for (pet/slot/appointment type) so the record
     # stays meaningful after the checkout window closes.

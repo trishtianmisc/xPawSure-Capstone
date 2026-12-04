@@ -153,8 +153,11 @@ Until the password is changed, the Clinic Admin must not access protected applic
 Receptionists can
 
 - Reschedule appointments and confirm follow-up requests
+- Cancel appointments; a cancellation automatically refunds every `PAID` fee
+  for the visit
 - Check patients in
-- Collect the consultation fee (GCash, card) and record cash payments
+- Confirm the remaining balance was paid, record how (cash, GCash, card), and
+  record the balance at check-in
 
 Receptionists may perform these actions only for their own clinic.
 
@@ -169,7 +172,8 @@ Receptionists cannot
 - Run AI screening
 - Manage user accounts
 - Access records outside their own clinic
-- Refund or void a payment that has already been paid
+- Manually refund or void a payment that has already been paid (cancelling the
+  appointment triggers the automatic refund instead)
 
 Patient visibility: a pet is a clinic patient once it has a non-deleted
 appointment at that clinic whose status is not `CANCELLED` or `NO_SHOW`.
@@ -185,6 +189,7 @@ done by first selecting an owner, then one of that owner's pets.
 
 Veterinarians can
 
+- Reset their own password through the registered email address in the mobile app
 - Manage consultations
 - Review AI screening results
 - Create prescriptions
@@ -218,6 +223,7 @@ Duplicate owner records are prohibited.
 Owners may:
 
 - Register and manage their profile
+- Request a password reset through their registered email
 - Register and manage their own pets
 - Perform AI-assisted screening (mobile only)
 - Book and cancel appointments
@@ -228,8 +234,11 @@ Owners may:
 - View vaccination history
 - Add, edit, and delete their own self-reported vaccination records
 - Choose whether their phone number appears on public pet QR profiles
+- Public pet QR profiles display the pet's vaccination names, dates given, next
+  due dates, and whether a record was owner-reported or veterinarian-entered;
+  batch, dose, route, and notes remain private
 - View AI screening history
-- Pay the clinic's consultation fee and then book an appointment
+- Pay the clinic's 50% down payment and then book an appointment
 
 Owners cannot:
 
@@ -240,7 +249,8 @@ Owners cannot:
 - Access other owners' data
 - Register a clinic
 - Record cash payments (cash is settled at the clinic counter)
-- Book an appointment without paying when the clinic charges a consultation fee
+- Book an appointment without paying the 50% down payment when the clinic
+  charges a consultation fee
 
 ---
 
@@ -331,7 +341,9 @@ its current `PENDING`/`CONFIRMED` status and the owner is notified with
 - Approve the new time. This only records `APT_RESCHEDULE_ACKNOWLEDGED_AT`; the
   appointment status and slot do not change.
 - Cancel the appointment through the normal owner cancellation flow. The
-  appointment becomes `CANCELLED` and the slot is freed.
+  appointment becomes `CANCELLED` and the slot is freed. If the consultation
+  fee was already `PAID`, the backend records a full ledger refund in the same
+  transaction; this is automatic and does not require staff approval.
 
 If the owner takes no action, the appointment stays scheduled at the new time.
 There is no automatic cancellation or slot hold. A second reschedule clears the
@@ -346,18 +358,41 @@ Payment comes before the appointment when the clinic charges a consultation fee.
 - The fee is set by the Clinic Admin in Clinic Settings
   (`CLINIC_SETTINGS.CLS_CONSULTATION_FEE`).
 - A fee of `0` means no payment is required and booking works unchanged.
-- When the fee is greater than `0`, an appointment cannot exist without a `PAID`
-  payment attached to it. This applies to owner bookings.
+- When the fee is greater than `0`, an owner appointment cannot be booked
+  without a `PAID` down payment covering at least 50% of the fee. Staff
+  counter bookings are paid in full.
+- Owners pay a 50% down payment online. The remaining 50% is due at the clinic
+  and is recorded by the receptionist when the patient checks in; check-in is
+  blocked until the receptionist confirms and records it.
+- The balance is recorded as a separate `PAID` `BALANCE` payment linked to the
+  visit through metadata, because `APT_ID` is one-to-one.
 - A payment covers exactly one appointment and belongs to exactly one clinic and
   one owner.
 - Amount, currency, and method are fixed when the checkout is created; clients
   never send an amount.
 - Owners pay online (`GCASH` or `CARD`). Cash is recorded by clinic staff at the
   counter and is never available to owners.
-- Unpaid checkouts can be cancelled (`VOID`). Settled payments are never edited
-  or deleted; refunds are a separate, audited operation.
+- Unpaid checkouts can be cancelled (`VOID`). A settled payment keeps its
+  amount and original receipt; a full refund flips its status to `REFUNDED`
+  instead of editing or deleting the record.
+- When an owner cancels an appointment after the clinic rescheduled it, every
+  `PAID` payment for the visit (down payment plus any recorded balance) is
+  automatically marked `REFUNDED` (full amount) and stamped with
+  `PAY_REFUNDED_AT`, `PAY_REFUND_REASON`, and a unique
+  `PAY_REFUND_REFERENCE` (`RFD-YYYYMMDD-XXXXXX`). The operation is idempotent
+  and audited; no provider refund API is called.
+- When a receptionist cancels an appointment through
+  `PATCH /api/appointments/{id}/`, every `PAID` payment for the visit is
+  automatically marked `REFUNDED` in full regardless of reschedule, with reason
+  `Receptionist cancelled the appointment.` The same ledger, audit, event, and
+  notification rules apply.
+- Refunds are ledger-only. Revenue and `paid_total` count `PAID` rows, so the
+  refunded amount drops out of the clinic's revenue for the original
+  `PAY_PAID_AT` period. `refunded_total` remains a separate figure, not a
+  negative adjustment.
 - Payment history is visible to the clinic's Receptionists and Clinic Admin, and
-  to the owner who paid.
+  to the owner who paid. Refunded receipts show the refund date, reason, and
+  reference.
 
 ---
 
@@ -398,8 +433,9 @@ the assigned veterinarian. This books the slot.
 
 - If the clinic's consultation fee is greater than `0`, the appointment moves
   to `CONFIRMATION` (displayed as `AWAITING PAYMENT`) and the owner receives a
-  payment prompt in the app. Only a successful payment moves it to `CONFIRMED`;
-  a generic status update cannot perform that transition.
+  payment prompt in the app. Only a successful 50% down payment moves it to
+  `CONFIRMED`; a generic status update cannot perform that transition. The
+  remaining balance is due at the clinic.
 - If the consultation fee is `0`, the appointment is confirmed immediately and
   no payment is created.
 
@@ -717,7 +753,43 @@ Notify owners when:
 - Appointment rescheduled by the clinic (requires approve/cancel action)
 - Appointment reminder
 - Screening results reviewed by veterinarian
-- Vaccination due
+- Vaccination due (see the vaccination reminder rules below)
+- Consultation-fee refund recorded (`PAYMENT_REFUNDED`)
+
+Vaccination reminder rules:
+
+- Constants: `VACCINATION_DUE_SOON_DAYS = 14`, `VACCINATION_OVERDUE_LOOKBACK_DAYS = 90`
+  (defined once in `backend/vaccinations/services.py`).
+- Only the latest dose per vaccine series counts; a newer dose in the same
+  series makes the older one never due and never reminded.
+- Stage is computed from the record's next due date in clinic-local
+  (Asia/Manila) time, never UTC: `DUE_SOON` for today through today + 14 days,
+  `OVERDUE` for up to 90 days past due, otherwise no stage. Records overdue by
+  more than 90 days keep their badge but are never notified, so the first scan
+  cannot flood an owner.
+- The automatic scan deduplicates on owner, type, reference, title, and
+  message; a Due soon notification does not block the later Overdue one.
+  Messages carry absolute dates, so renewals are safe.
+- Two producers, one notification type: a lazy idempotent scan when the owner
+  opens the notification list or unread count (title `Vaccination Due Soon` /
+  `Vaccination Overdue`, in-app only), and the receptionist "Remind owner"
+  action on a due row of the Patient record page (title `Clinic reminder`,
+  naming the clinic, plus an email to the owner carrying only the clinic
+  name, pet, vaccine, and due date). Errors in the scan are logged and never
+  break the notification bell.
+- Clinic reminders deduplicate per (vaccination, stage) among clinic-sent
+  notifications only; the stage of an existing clinic reminder is derived
+  from its creation time (clinic-local calendar day) and the record's next
+  due date. Edge case: editing a record's next due date after a reminder was
+  sent changes the stage derived for that old reminder, because it is
+  recomputed from the new due date.
+- `owner_reminded` on the Patient history reflects clinic-sent reminders
+  only; the automatic scan never sets it.
+- The automatic scan is in-app only: no email, SMS, or push. Clinic reminders
+  send the same text by email after the notification is saved
+  (`transaction.on_commit`); email failures are logged, never fail the
+  request, and are not retried for that stage because the in-app
+  notification already exists.
 
 For clinic staff, notify when:
 

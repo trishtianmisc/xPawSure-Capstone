@@ -196,7 +196,7 @@ The database is divided into the following modules.
   veterinarian-issued records remain read-only to owners.
 - Owner phone numbers appear on public pet QR profiles only with explicit
   owner-profile consent; consent defaults off and resets when the number changes.
-- When the clinic charges a consultation fee, an Appointment may only be created from a PAID Payment, and one Payment funds exactly one Appointment.
+- When the clinic charges a consultation fee, an owner Appointment may only be created from a PAID 50% down payment; staff counter bookings are paid in full. The remaining balance is recorded at check-in as a separate BALANCE payment. One Payment funds exactly one Appointment.
 - Super Admin has cross-clinic access.
 
 ---

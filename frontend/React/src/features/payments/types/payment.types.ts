@@ -4,6 +4,8 @@ export type PaymentMethod = 'GCASH' | 'CARD' | 'CASH'
 
 export type PaymentProvider = 'MOCK' | 'PAYMONGO' | 'XENDIT' | 'CASH'
 
+export type PaymentKind = 'FULL' | 'DOWN_PAYMENT' | 'BALANCE'
+
 export type MockCheckoutOutcome = 'success' | 'decline' | 'expire'
 
 export interface Payment {
@@ -15,6 +17,10 @@ export interface Payment {
   appointment_id: string | null
   pet_name: string | null
   amount: number
+  kind: PaymentKind
+  fee_total: number
+  down_payment: number
+  balance_due: number
   currency: string
   method: PaymentMethod
   status: PaymentStatus
@@ -23,8 +29,30 @@ export interface Payment {
   expires_at: string | null
   paid_at: string | null
   failure_reason: string | null
+  refunded_at: string | null
+  refund_reason: string | null
+  refund_reference: string | null
   created_at: string
   updated_at: string
+}
+
+/** Read-only payment summary embedded in every appointment-detail payload. */
+export interface AppointmentPaymentSummary {
+  status: PaymentStatus
+  amount: number
+  kind: PaymentKind
+  fee_total: number
+  down_payment: number
+  balance_due: number
+  balance_paid: boolean
+  currency: string
+  method: PaymentMethod
+  reference_no: string
+  provider_ref: string | null
+  paid_at: string | null
+  refunded_at: string | null
+  refund_reason: string | null
+  refund_reference: string | null
 }
 
 export interface CheckoutPayload {

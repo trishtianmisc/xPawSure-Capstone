@@ -1,7 +1,11 @@
+import uuid
 from datetime import date, timedelta
+from unittest import mock
 
+from django.db import connection
 from django.db.models import Max
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -10,6 +14,9 @@ from appointments.models import Appointment, AppointmentStatus, AppointmentType
 from appointments.services import get_clinic_timezone
 from clinics.models import Clinic
 from consultations.models import Consultation
+from core.email_service import EmailResult
+from notifications.models import Notification, NotificationType
+from notifications.services import NotificationService
 from owners.models import OwnerProfile
 from pets.models import Pet, Sex
 from prescriptions.models import Prescription, PrescriptionItem, PrescriptionRoute
@@ -608,3 +615,253 @@ class ReceptionistPetHistoryTests(ReceptionistPetBase):
         user.save()
         response = self._history(self.patient_a.pet_id, 'rec-noprofile@example.com')
         self.assertEqual(response.status_code, 400)
+
+
+class ReceptionistVaccinationRemindBase(ReceptionistPetBase):
+
+    def setUp(self):
+        super().setUp()
+        today = timezone.localdate()
+        self.vac_due = self._vaccination(self.patient_a, 'Rabies', today + timedelta(days=5))
+        self.vac_far = self._vaccination(self.patient_a, 'DHPP', today + timedelta(days=60))
+        self.vac_old = self._vaccination(self.patient_a, 'Bordetella', today - timedelta(days=200))
+        self.vac_stray = self._vaccination(self.stray, 'Rabies', today + timedelta(days=5))
+
+    def _vaccination(self, pet, name, next_due, date_given=None, series_id=None):
+        return VaccinationRecord.objects.create(
+            pet_id=pet,
+            vac_name=name,
+            vac_date_given=date_given or (timezone.localdate() - timedelta(days=300)),
+            vac_next_due=next_due,
+            vac_series_id=series_id or uuid.uuid4(),
+            vac_source=VaccinationSource.VET,
+        )
+
+    def _remind(self, vac, email=REC_A_EMAIL):
+        return self.client.post(
+            f'/api/receptionist/vaccinations/{vac.vac_id}/remind/',
+            **self._auth(email),
+        )
+
+    def _owner_reminders(self):
+        return Notification.objects.filter(
+            usr_id_id=self.owner_user.usr_id,
+            ntf_type=NotificationType.VACCINATION_REMINDER,
+        )
+
+    def _patch_email(self, success=True):
+        return mock.patch(
+            'pets.views_receptionist.send_templated_email',
+            return_value=EmailResult(success=success),
+        )
+
+
+class ReceptionistVaccinationRemindTests(ReceptionistVaccinationRemindBase):
+
+    def test_remind_creates_one_clinic_notification_and_one_email(self):
+        with self._patch_email() as send_email, self.captureOnCommitCallbacks(execute=True):
+            response = self._remind(self.vac_due)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, {'already_sent': False, 'email_sent': True})
+        self.assertEqual(self._owner_reminders().count(), 1)
+
+        reminder = self._owner_reminders().get()
+        self.assertEqual(reminder.ntf_title, 'Clinic reminder')
+        self.assertEqual(
+            reminder.ntf_message,
+            f"Clinic A reminds you: Rex's Rabies is due on "
+            f'{self.vac_due.vac_next_due:%Y-%m-%d}. Please book an appointment.',
+        )
+
+        send_email.assert_called_once()
+        kwargs = send_email.call_args.kwargs
+        self.assertEqual(kwargs['to_email'], OWNER_EMAIL)
+        self.assertEqual(kwargs['template_name'], 'emails/clinic_vaccination_reminder.html')
+        self.assertEqual(kwargs['context'], {
+            'clinic': 'Clinic A',
+            'pet': 'Rex',
+            'vaccine': 'Rabies',
+            'due_date': self.vac_due.vac_next_due,
+        })
+        self.assertEqual(kwargs['text_body'], reminder.ntf_message)
+
+    def test_remind_creates_notification_visible_in_owner_bell(self):
+        with self._patch_email(), self.captureOnCommitCallbacks(execute=True):
+            self._remind(self.vac_due)
+
+        bell = self.client.get('/api/notifications/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(bell.status_code, 200, bell.data)
+        titles = [row['ntf_title'] for row in bell.data['results']]
+        self.assertIn('Clinic reminder', titles)
+        self.assertIn('Vaccination Due Soon', titles)
+
+    def test_remind_is_idempotent_without_a_second_email(self):
+        with self._patch_email() as send_email, self.captureOnCommitCallbacks(execute=True):
+            first = self._remind(self.vac_due)
+            second = self._remind(self.vac_due)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data, {'already_sent': False, 'email_sent': True})
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data, {'already_sent': True})
+        self.assertEqual(self._owner_reminders().count(), 1)
+        send_email.assert_called_once()
+
+    def test_email_failure_returns_success_with_email_sent_false(self):
+        with (
+            self._patch_email(success=False) as send_email,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self._remind(self.vac_due)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data, {'already_sent': False, 'email_sent': False})
+        self.assertEqual(self._owner_reminders().count(), 1)
+        send_email.assert_called_once()
+
+    def test_not_due_returns_400(self):
+        response = self._remind(self.vac_far)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('not due', response.data['detail'])
+
+        beyond_lookback = self._remind(self.vac_old)
+        self.assertEqual(beyond_lookback.status_code, 400, beyond_lookback.data)
+        self.assertEqual(self._owner_reminders().count(), 0)
+
+    def test_non_latest_dose_returns_400(self):
+        today = timezone.localdate()
+        self._vaccination(
+            self.patient_a, 'Rabies', today + timedelta(days=500),
+            date_given=today - timedelta(days=5),
+            series_id=self.vac_due.vac_series_id,
+        )
+        response = self._remind(self.vac_due)
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(self._owner_reminders().count(), 0)
+
+    def test_other_clinic_vaccination_returns_404(self):
+        response = self._remind(self.vac_due, email=REC_B_EMAIL)
+        self.assertEqual(response.status_code, 404, response.data)
+        self.assertEqual(self._owner_reminders().count(), 0)
+
+    def test_non_patient_pet_returns_404(self):
+        response = self._remind(self.vac_stray)
+        self.assertEqual(response.status_code, 404, response.data)
+        self.assertEqual(self._owner_reminders().count(), 0)
+
+    def test_unknown_vaccination_returns_404(self):
+        response = self.client.post(
+            f'/api/receptionist/vaccinations/{uuid.uuid4()}/remind/',
+            **self._auth(REC_A_EMAIL),
+        )
+        self.assertEqual(response.status_code, 404, response.data)
+
+    def test_non_receptionist_roles_get_403(self):
+        self._create_user('remind-vet@example.com', UserRole.VETERINARIAN, 'Vic', 'Vet')
+        self._create_user('remind-admin@example.com', UserRole.CLINIC_ADMIN, 'Ada', 'Admin')
+        for email in (OWNER_EMAIL, 'remind-vet@example.com', 'remind-admin@example.com'):
+            response = self._remind(self.vac_due, email=email)
+            self.assertEqual(response.status_code, 403, email)
+        self.assertEqual(self._owner_reminders().count(), 0)
+
+    def test_overdue_stage_can_follow_due_soon(self):
+        with self._patch_email() as send_email, self.captureOnCommitCallbacks(execute=True):
+            first = self._remind(self.vac_due)
+            auth = self._auth(REC_A_EMAIL)
+            with mock.patch(
+                'vaccinations.services.timezone.localdate',
+                return_value=timezone.localdate() + timedelta(days=20),
+            ):
+                second = self.client.post(
+                    f'/api/receptionist/vaccinations/{self.vac_due.vac_id}/remind/',
+                    **auth,
+                )
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data, {'already_sent': False, 'email_sent': True})
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data, {'already_sent': False, 'email_sent': True})
+        self.assertEqual(self._owner_reminders().count(), 2)
+        self.assertEqual(send_email.call_count, 2)
+
+
+class ReceptionistVaccinationHistoryDueTests(ReceptionistVaccinationRemindBase):
+
+    def _history(self):
+        return self.client.get(
+            f'/api/receptionist/pets/{self.patient_a.pet_id}/history/',
+            **self._auth(REC_A_EMAIL),
+        )
+
+    def _row(self, response, vac_id):
+        return next(
+            row for row in response.data['vaccinations']
+            if row['id'] == str(vac_id)
+        )
+
+    def test_history_carries_due_status_and_owner_reminded(self):
+        response = self._history()
+        self.assertEqual(response.status_code, 200, response.data)
+
+        due_row = self._row(response, self.vac_due.vac_id)
+        self.assertEqual(due_row['due_status'], 'DUE_SOON')
+        self.assertFalse(due_row['owner_reminded'])
+        self.assertIsNone(self._row(response, self.vac_far.vac_id)['due_status'])
+        self.assertIsNone(self._row(response, self.vac_old.vac_id)['due_status'])
+
+    def test_history_overdue_within_lookback(self):
+        self.vac_far.vac_next_due = timezone.localdate() - timedelta(days=40)
+        self.vac_far.save(update_fields=['vac_next_due'])
+        response = self._history()
+        self.assertEqual(
+            self._row(response, self.vac_far.vac_id)['due_status'], 'OVERDUE',
+        )
+
+    def test_history_non_latest_dose_has_no_due_status(self):
+        today = timezone.localdate()
+        self._vaccination(
+            self.patient_a, 'Rabies', today + timedelta(days=500),
+            date_given=today - timedelta(days=5),
+            series_id=self.vac_due.vac_series_id,
+        )
+        response = self._history()
+        self.assertIsNone(self._row(response, self.vac_due.vac_id)['due_status'])
+
+    def test_history_owner_reminded_true_after_remind(self):
+        self._remind(self.vac_due)
+        response = self._history()
+        row = self._row(response, self.vac_due.vac_id)
+        self.assertEqual(row['due_status'], 'DUE_SOON')
+        self.assertTrue(row['owner_reminded'])
+
+    def test_automatic_scan_does_not_set_owner_reminded(self):
+        NotificationService.ensure_vaccination_reminders(self.owner_user.usr_id)
+        automatic = self._owner_reminders().filter(
+            ntf_reference_id=self.vac_due.vac_id,
+        )
+        self.assertEqual(automatic.count(), 1)
+        self.assertEqual(automatic.get().ntf_title, 'Vaccination Due Soon')
+
+        response = self._history()
+        self.assertFalse(
+            self._row(response, self.vac_due.vac_id)['owner_reminded'],
+        )
+
+        with self._patch_email(), self.captureOnCommitCallbacks(execute=True):
+            self._remind(self.vac_due)
+        response = self._history()
+        self.assertTrue(
+            self._row(response, self.vac_due.vac_id)['owner_reminded'],
+        )
+
+    def test_history_queries_notification_table_once(self):
+        self._remind(self.vac_due)
+        auth = self._auth(REC_A_EMAIL)
+        with CaptureQueriesContext(connection) as context:
+            response = self.client.get(
+                f'/api/receptionist/pets/{self.patient_a.pet_id}/history/',
+                **auth,
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        notification_queries = [
+            query for query in context.captured_queries
+            if 'NOTIFICATION' in query['sql']
+        ]
+        self.assertEqual(len(notification_queries), 1)

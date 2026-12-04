@@ -930,7 +930,7 @@ class AppointmentService:
             raise InvalidTransitionError('Appointment not found.')
 
         from notifications.models import NotificationType
-        from payments.models import Payment, PaymentStatus
+        from payments.models import Payment, PaymentKind, PaymentStatus
         from payments.services import PaymentService
 
         try:
@@ -971,7 +971,14 @@ class AppointmentService:
             raise InvalidTransitionError(
                 'This payment has already been used for another appointment.',
             )
-        if payment.pay_amount < PaymentService.get_fee(appointment.cln_id_id):
+        required_amount = (
+            PaymentService.down_payment_amount(
+                PaymentService.get_fee(appointment.cln_id_id),
+            )
+            if payment.pay_kind == PaymentKind.DOWN_PAYMENT
+            else PaymentService.get_fee(appointment.cln_id_id)
+        )
+        if payment.pay_amount < required_amount:
             raise InvalidTransitionError(
                 'The payment does not cover the consultation fee.',
             )
@@ -1028,13 +1035,19 @@ class AppointmentService:
 
     @staticmethod
     @transaction.atomic
-    def update_status(apt_id, new_status, user_id, cancellation_reason=None):
+    def update_status(
+        apt_id, new_status, user_id, cancellation_reason=None,
+        refund_on_cancellation=False, refund_requires_reschedule=True,
+        refund_reason=None, ip_address=None, balance_confirmed=False,
+        balance_method=None,
+    ):
         try:
             appointment = Appointment.objects.select_for_update().get(apt_id=apt_id)
         except Appointment.DoesNotExist:
             raise ValueError('Appointment not found.')
 
         current = appointment.apt_status
+        was_rescheduled = appointment.apt_rescheduled_at is not None
         allowed = AppointmentService.VALID_TRANSITIONS.get(current, [])
 
         if new_status not in allowed:
@@ -1056,6 +1069,32 @@ class AppointmentService:
                 raise InvalidTransitionError(
                     'Cannot check in before the appointment date.',
                 )
+
+            # Owners pay 50% online; the remaining balance is collected at the
+            # counter. A check-in is only valid once the receptionist confirms
+            # that money and records how it was paid.
+            from payments.services import PaymentError, PaymentService
+
+            summary = PaymentService.balance_summary(appointment)
+            if summary['balance_due'] > 0:
+                if not balance_confirmed:
+                    raise InvalidTransitionError(
+                        'Confirm the remaining balance was paid before '
+                        'checking in.',
+                    )
+                if not balance_method:
+                    raise InvalidTransitionError(
+                        'Choose how the remaining balance was paid.',
+                    )
+                try:
+                    PaymentService.record_balance(
+                        appointment=appointment,
+                        method=balance_method,
+                        actor_user_id=user_id,
+                        ip_address=ip_address,
+                    )
+                except PaymentError as exc:
+                    raise InvalidTransitionError(exc.detail) from exc
         if new_status == AppointmentStatus.NO_SHOW and not is_past_due:
             raise InvalidTransitionError(
                 'Cannot mark an appointment as no-show before its '
@@ -1088,6 +1127,22 @@ class AppointmentService:
                 slot.save(update_fields=['vsl_appointment', 'vsl_status', 'vsl_updated_at'])
 
         appointment.save()
+
+        if (
+            new_status == AppointmentStatus.CANCELLED
+            and refund_on_cancellation
+            and (was_rescheduled or not refund_requires_reschedule)
+        ):
+            # Owner cancellation keeps its reschedule gate; receptionist
+            # cancellation refunds any linked paid fee.
+            from payments.services import PaymentService
+
+            PaymentService.refund_for_cancelled_appointment(
+                appointment=appointment,
+                actor_user_id=user_id,
+                reason=refund_reason,
+                ip_address=ip_address,
+            )
 
         # System-triggered changes (the past-due reconcile on read) pass
         # user_id=None; there is no system user to attribute and a failed
@@ -2393,7 +2448,7 @@ class ReceptionistPetService:
         vaccinations = VaccinationRecord.objects.filter(
             pet_id=pet,
         ).select_related(
-            'stf_id__usr_id', 'con_id',
+            'stf_id__usr_id', 'con_id', 'pet_id__own_id',
         ).order_by('-vac_date_given', '-vac_created_at')
 
         appointments = Appointment.objects.filter(

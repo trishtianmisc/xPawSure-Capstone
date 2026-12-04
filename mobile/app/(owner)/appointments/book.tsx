@@ -25,10 +25,16 @@ import type { OwnerSlot } from '../../../features/appointment/types'
 import { useCancelPayment } from '../../../features/payment/hooks/useCancelPayment'
 import { useCreateCheckout } from '../../../features/payment/hooks/useCreateCheckout'
 import { usePayment } from '../../../features/payment/hooks/usePayment'
+import { downPaymentAmount, remainingBalance } from '../../../features/payment/lib/amounts'
 import { formatMoney } from '../../../features/payment/lib/format'
 import { OWNER_METHODS } from '../../../features/payment/lib/methods'
 import type { Payment, PaymentMethod } from '../../../features/payment/types'
 import { useScreenings } from '../../../features/screening/hooks/useScreenings'
+import {
+  XPawBottomSheet,
+  XPawSheetDetailRow,
+  XPawSheetDetails,
+} from '../../../src/components/XPawBottomSheet'
 import { useTheme, type AppColors } from '../../../src/context/ThemeContext'
 import { font } from '../../../src/theme/typography'
 import { apiErrorCode, apiErrorMessage, apiErrorStatus } from '../../../src/utils/error'
@@ -65,6 +71,12 @@ interface DayChip {
   weekday: string
   day: string
   month: string
+}
+
+interface BookingConflict {
+  clinic: { cln_id: string; cln_name: string }
+  when: string
+  vetName: string | null
 }
 
 function buildDays(count: number): DayChip[] {
@@ -117,6 +129,7 @@ export default function BookAppointmentScreen() {
   const [paymentError, setPaymentError] = useState<string | null>(null)
   // Set when the booking endpoint reports a fee the clinic list did not show.
   const [feeRequired, setFeeRequired] = useState(false)
+  const [bookingConflict, setBookingConflict] = useState<BookingConflict | null>(null)
   const bookingInFlight = useRef(false)
 
   const { data: clinics = [], isLoading: clinicsLoading, isError: clinicsError } = useClinics()
@@ -164,6 +177,9 @@ export default function BookAppointmentScreen() {
   )
   // Once a checkout exists the poll is the source of truth about its status.
   const payment = livePayment ?? checkout
+  const feeTotal = payment?.fee_total ?? consultationFee
+  const downPayment = payment?.down_payment ?? downPaymentAmount(consultationFee)
+  const balanceDue = payment?.balance_due ?? remainingBalance(consultationFee)
   useEffect(() => {
     if (livePayment && livePayment.status !== checkout?.status) {
       setCheckout(livePayment)
@@ -200,7 +216,7 @@ export default function BookAppointmentScreen() {
     )
   }
 
-  function selectClinic(clinic: { cln_id: string; cln_name: string }) {
+  function applyClinicSelection(clinic: { cln_id: string; cln_name: string }) {
     if (clinic.cln_id !== clinicId) {
       setClinicId(clinic.cln_id)
       setClinicName(clinic.cln_name)
@@ -213,7 +229,9 @@ export default function BookAppointmentScreen() {
       setPaymentError(null)
       setFeeRequired(false)
     }
+  }
 
+  function selectClinic(clinic: { cln_id: string; cln_name: string }) {
     // Soft guard: the pet may already have a live appointment at this clinic.
     // The owner can override — the booking API itself stays permissive.
     const conflict = findConflictingAppointment(
@@ -228,16 +246,22 @@ export default function BookAppointmentScreen() {
         hour: 'numeric',
         minute: '2-digit',
       })
-      Alert.alert(
-        'Pet already booked',
-        `${screening?.pet_name ?? 'Your pet'} already has an upcoming appointment at ${clinic.cln_name} on ${when}${conflict.vet_name ? ` with ${conflict.vet_name}` : ''}. Book another consultation anyway?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Book anyway', onPress: () => setStep(2) },
-        ],
-      )
+      setBookingConflict({
+        clinic,
+        when,
+        vetName: conflict.vet_name,
+      })
       return
     }
+
+    applyClinicSelection(clinic)
+    setStep(2)
+  }
+
+  function bookAnotherAppointment() {
+    if (!bookingConflict) return
+    applyClinicSelection(bookingConflict.clinic)
+    setBookingConflict(null)
     setStep(2)
   }
 
@@ -584,7 +608,15 @@ export default function BookAppointmentScreen() {
                     style={[styles.optionCard, selected && styles.optionCardSelected]}
                   >
                     <View style={styles.optionIcon}>
-                      <MaterialCommunityIcons color={colors.primary} name="stethoscope" size={20} />
+                      {vet.profile_picture ? (
+                        <Image
+                          accessibilityLabel={`${vet.full_name}'s profile picture`}
+                          source={{ uri: vet.profile_picture }}
+                          style={styles.vetProfileImage}
+                        />
+                      ) : (
+                        <MaterialCommunityIcons color={colors.primary} name="stethoscope" size={20} />
+                      )}
                     </View>
                     <View style={styles.optionBody}>
                       <Text style={styles.optionTitle}>{vet.full_name}</Text>
@@ -687,12 +719,22 @@ export default function BookAppointmentScreen() {
               <SummaryRow label="Time" value={slot ? formatTime(slot.vsl_start_time) : '—'} />
               <SummaryRow label="Skin scan" value={screening?.disease ?? '—'} />
               {requiresPayment ? (
-                <View style={styles.summaryFeeRow}>
-                  <Text style={styles.summaryFeeLabel}>Consultation fee</Text>
-                  <Text style={styles.summaryFeeValue}>
-                    {formatMoney(consultationFee, payment?.currency ?? 'PHP')}
-                  </Text>
-                </View>
+                <>
+                  <View style={styles.summaryFeeRow}>
+                    <Text style={styles.summaryFeeLabel}>Consultation fee</Text>
+                    <Text style={styles.summaryFeeValue}>
+                      {formatMoney(feeTotal, payment?.currency ?? 'PHP')}
+                    </Text>
+                  </View>
+                  <SummaryRow
+                    label="Down payment today"
+                    value={formatMoney(downPayment, payment?.currency ?? 'PHP')}
+                  />
+                  <SummaryRow
+                    label="Balance at clinic"
+                    value={formatMoney(balanceDue, payment?.currency ?? 'PHP')}
+                  />
+                </>
               ) : null}
             </View>
 
@@ -717,10 +759,18 @@ export default function BookAppointmentScreen() {
         {step === PAYMENT_STEP && (
           <View style={styles.list}>
             <View style={styles.feeCard}>
-              <Text style={styles.feeLabel}>Consultation fee</Text>
+              <Text style={styles.feeLabel}>Down payment</Text>
               <Text style={styles.feeAmount}>
-                {formatMoney(payment?.amount ?? consultationFee, payment?.currency ?? 'PHP')}
+                {formatMoney(payment?.amount ?? downPayment, payment?.currency ?? 'PHP')}
               </Text>
+              <SummaryRow
+                label="Consultation fee"
+                value={formatMoney(feeTotal, payment?.currency ?? 'PHP')}
+              />
+              <SummaryRow
+                label="Balance at clinic"
+                value={formatMoney(balanceDue, payment?.currency ?? 'PHP')}
+              />
               <View style={styles.summaryDivider} />
               <SummaryRow label="Clinic" value={clinicName ?? '—'} />
               <SummaryRow label="Pet" value={screening?.pet_name ?? 'Your pet'} />
@@ -854,7 +904,7 @@ export default function BookAppointmentScreen() {
                   ? payment.status === 'PENDING'
                     ? 'Open checkout page'
                     : `Pay again (${formatMoney(payment.amount, payment.currency)})`
-                  : `Pay ${formatMoney(consultationFee, 'PHP')} & book`}
+                  : 'Pay Down Payment(50%) &  Book'}
               </Text>
             )}
           </Pressable>
@@ -873,6 +923,36 @@ export default function BookAppointmentScreen() {
           </Pressable>
         )}
       </View>
+
+      <XPawBottomSheet
+        visible={!!bookingConflict}
+        icon="calendar-remove-outline"
+        title={`${screening?.pet_name ?? 'Your pet'} already has a visit booked`}
+        message="You already have an upcoming appointment at this clinic. Keep the current booking, or book another visit anyway."
+        note="You can reschedule or cancel the current booking anytime from Appointments."
+        onClose={() => setBookingConflict(null)}
+        primaryAction={{
+          label: 'Keep current booking',
+          onPress: () => setBookingConflict(null),
+        }}
+        secondaryAction={{
+          label: 'Book another anyway',
+          onPress: bookAnotherAppointment,
+        }}
+      >
+        {bookingConflict ? (
+          <XPawSheetDetails>
+            <XPawSheetDetailRow icon="calendar-clock" value={bookingConflict.when} />
+            <XPawSheetDetailRow
+              icon="map-marker-outline"
+              value={bookingConflict.clinic.cln_name}
+            />
+            {bookingConflict.vetName ? (
+              <XPawSheetDetailRow icon="stethoscope" value={bookingConflict.vetName} />
+            ) : null}
+          </XPawSheetDetails>
+        ) : null}
+      </XPawBottomSheet>
     </View>
   )
 }
@@ -1011,6 +1091,7 @@ const createStyles = (colors: AppColors) => StyleSheet.create({
     width: 42,
   },
   clinicLogoImage: { borderRadius: 12, height: '100%', width: '100%' },
+  vetProfileImage: { borderRadius: 21, height: 42, width: 42 },
   optionBody: { flex: 1, gap: 2 },
   optionTitle: { ...font.semibold, color: colors.text, fontSize: 15 },
   optionSubtitle: { ...font.regular, color: colors.textSecondary, fontSize: 12.5 },

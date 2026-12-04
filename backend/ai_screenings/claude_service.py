@@ -65,24 +65,24 @@ SCREENING_MESSAGES = {
         'better lighting and focus.'
     ),
     'NOT_DOG_SKIN': (
-        'No dog detected. Please upload a photo of your dog.'
+        'No dog is visible in this photo. Please upload a photo that clearly '
+        'shows your dog.'
     ),
     'SKIN_NOT_VISIBLE': (
         'The dog is too far away or the affected skin area is not clearly '
         'visible. Move closer to capture the affected area.'
     ),
     'NO_VISIBLE_LESIONS': (
-        'The skin appears healthy in this photo, with no obvious signs of the skin '
-        'conditions this screening can assess. This does not rule out a skin '
-        'condition; consult a veterinarian if you are concerned.'
+        'No visible skin concerns are apparent in this photo. This does not rule '
+        'out a skin condition; consult a veterinarian if you are concerned.'
     ),
     'WOUND_OR_INJURY': (
         'This photo appears more consistent with a wound or injury than the skin '
         'conditions this screening can assess. A veterinarian should evaluate it.'
     ),
     'UNCERTAIN': (
-        'The photo could not be confidently assessed for screening. Please upload '
-        'a clearer or more suitable photo, or consult a veterinarian.'
+        'A dog is visible, but its skin cannot be assessed, such as when fur covers '
+        'it. Screening stops. Please try a clear close-up with the fur gently parted.'
     ),
 }
 
@@ -177,19 +177,25 @@ SYSTEM_PROMPT = (
     'Recommend professional veterinary evaluation when appropriate. '
     'Never prescribe medication or a treatment plan. Record every finding '
     'through the provided tool.'
+    ' Distinguish dog presence from visible skin: fur covering a visible dog is '
+    'not evidence that the photo contains no dog.'
 )
 
 USER_PROMPT = (
     'Review this single photograph for canine skin disease screening. First '
     'set dog_present: true only when a dog is recognizable in the image; set '
     'it false for rooms, floors, furniture, people, objects, scenery, or any '
-    'image without a dog. When dog_present is false the image is never '
-    'suitable: use NOT_DOG_SKIN. When a dog is present, set '
+    'image without a dog. Use NOT_DOG_SKIN only when no dog is visible. When '
+    'dog_present is false the image is never suitable: use NOT_DOG_SKIN. '
+    'When a dog is present, set '
     'skin_area_visible: true only when the dog\u2019s skin, fur, or affected '
     'body area is sufficiently visible and close enough to evaluate; set it '
     'false when the dog is too far away, too small in the frame, or the '
     'affected area cannot be seen. When skin_area_visible is false, use '
-    'SKIN_NOT_VISIBLE. Set subject_scale from the whole uploaded frame, '
+    'SKIN_NOT_VISIBLE. A visible dog whose skin is covered by fur, out of '
+    'frame, or otherwise not assessable must use SKIN_NOT_VISIBLE or '
+    'UNCERTAIN, never NOT_DOG_SKIN or NO_VISIBLE_LESIONS. Set subject_scale '
+    'from the whole uploaded frame, '
     'including any border or background: CLOSE_UP when the affected skin '
     'area fills most of the frame, MID_RANGE when the dog and affected area '
     'are clearly visible at a reasonable distance, and FAR_AWAY when the dog '
@@ -225,9 +231,10 @@ USER_PROMPT = (
     'abnormality is present, and the '
     'visible pattern could be one of the supported canine skin conditions. '
     'Use NO_VISIBLE_LESIONS only when canine skin is clearly visible, '
-    'appears normal, and abnormality_visible is false, with no wound, cut, '
-    'injury, or visible lesion. A wound, cut, or injury is not healthy skin '
-    'and must use WOUND_OR_INJURY. Use UNCERTAIN when the image cannot be '
+    'the image is adequate, the skin appears normal, and abnormality_visible '
+    'is false, with no wound, cut, injury, or visible lesion. A wound, cut, '
+    'or injury is not healthy skin and must use WOUND_OR_INJURY. Use '
+    'UNCERTAIN when the image cannot be '
     'confidently assessed. All non-SUITABLE '
     'choices must be NOT_ELIGIBLE. For non-eligible photos, set '
     'comparison_label to UNCLEAR, except use OTHER for a wound or injury, and '
@@ -283,12 +290,14 @@ FINDINGS_TOOL = {
                     'FAR_AWAY, lesion_visibility is CLEAR, a visible abnormality is '
                     'present, and the image is adequate. Normal or '
                     'healthy-looking skin must use NO_VISIBLE_LESIONS. Use '
-                    'NOT_DOG_SKIN when no dog is recognizable (rooms, '
-                    'floors, furniture, people, objects, scenery). Use '
+                    'NOT_DOG_SKIN only when no dog is visible. If a dog is '
+                    'visible but its skin is obscured by fur or otherwise cannot be '
+                    'assessed, use SKIN_NOT_VISIBLE or UNCERTAIN. Use '
                     'SKIN_NOT_VISIBLE when the dog is too far away or the affected '
                     'skin area is not clearly visible. Use '
-                    'NO_VISIBLE_LESIONS only when canine skin is clearly visible and '
-                    'appears normal, with no wound, cut, injury, or lesion. Use '
+                    'NO_VISIBLE_LESIONS only when canine skin is clearly visible, '
+                    'image quality is adequate, and it appears normal, with no wound, '
+                    'cut, injury, or lesion. Use '
                     'WOUND_OR_INJURY for a wound, cut, or injury; never describe a '
                     'wound as healthy.'
                 ),
@@ -660,6 +669,10 @@ def _normalize_result(tool_input: dict) -> dict:
     elif image_suitability == 'POOR_QUALITY' and adequate:
         raise MalformedClaudeResponse(
             'A POOR_QUALITY image cannot have adequate image quality.',
+        )
+    elif image_suitability == 'NO_VISIBLE_LESIONS' and not adequate:
+        raise MalformedClaudeResponse(
+            'NO_VISIBLE_LESIONS requires clearly visible skin and adequate image quality.',
         )
 
     vet_recommendation = _text(

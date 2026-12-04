@@ -3,6 +3,7 @@ import * as Linking from 'expo-linking'
 import { useEffect, useState } from 'react'
 
 import { apiErrorMessage } from '../../../src/utils/error'
+import { downPaymentAmount, remainingBalance } from '../lib/amounts'
 import type { OwnerPaymentMethod, Payment } from '../types'
 import { useCancelPayment } from './useCancelPayment'
 import { useCreateFollowUpCheckout } from './useCreateFollowUpCheckout'
@@ -110,9 +111,14 @@ export function useFollowUpPayment({
     })
   }
 
+  const expectedDownPayment = downPaymentAmount(fee)
+
   return {
     active,
-    amount: active?.amount ?? fee,
+    amount: active?.amount ?? expectedDownPayment,
+    feeTotal: active?.fee_total ?? fee,
+    downPayment: active?.down_payment ?? expectedDownPayment,
+    balanceDue: active?.balance_due ?? remainingBalance(fee),
     currency: active?.currency ?? 'PHP',
     method,
     selectMethod,

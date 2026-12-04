@@ -37,8 +37,11 @@ export default function ScreeningHistoryScreen() {
   // Generates styles based on the current theme.
   const styles = useMemo(() => createStyles(colors), [colors])
 
-  // Fetches all screening records from the screening API.
-  const { data, isLoading, isError, refetch } = useAllScreenings()
+  // Gets optional pet context from the route parameters.
+  const { petId, petName } = useLocalSearchParams<{ petId?: string; petName?: string }>()
+
+  // Fetches screening records, scoped to the selected pet when provided.
+  const { data, isLoading, isError, refetch } = useAllScreenings(petId)
 
   // Creates a reusable function to reload screening records.
   const refreshScreenings = useCallback(() => refetch(), [refetch])
@@ -46,8 +49,6 @@ export default function ScreeningHistoryScreen() {
   // Handles the pull-to-refresh state and action.
   const { refreshing, onRefresh } = usePullToRefresh(refreshScreenings)
 
-  // Gets an optional pet ID from the route parameters.
-  const { petId } = useLocalSearchParams<{ petId?: string }>()
 
   /**
    * Handles the back button.
@@ -92,8 +93,9 @@ export default function ScreeningHistoryScreen() {
             size={22}
           />
         </Pressable>
-
-        <Text style={styles.headerTitle}>Screening History</Text>
+        <Text style={styles.headerTitle}>
+          {petId ? `${petName || 'Pet'}'s Screening History` : 'Screening History'}
+        </Text>
 
         {/* Right-side spacing to balance the header layout. */}
         <View style={styles.headerRight} />
@@ -243,9 +245,10 @@ export default function ScreeningHistoryScreen() {
             {/* Button that takes the user to the screening process. */}
             <Pressable
               accessibilityRole="button"
-              onPress={() =>
-                router.push('/(owner)/pets/screening', { withAnchor: true })
-              }
+              onPress={() => router.push({
+                pathname: '/(owner)/pets/screening',
+                params: petId ? { petId } : undefined,
+              }, { withAnchor: true })}
               style={styles.emptyButton}
             >
               <Text style={styles.emptyButtonText}>

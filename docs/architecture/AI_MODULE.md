@@ -419,12 +419,15 @@ The gate returns these internal statuses; the mobile app shows one universal
 owner-facing precaution for every non-`SUITABLE` status and keeps the specific
 status/reason for internal processing:
 
-- `NOT_DOG_SKIN`
-- `SKIN_NOT_VISIBLE`
-- `NO_VISIBLE_LESIONS` (with a caveat that this does not rule out disease)
-- `WOUND_OR_INJURY` (never described as healthy)
-- `POOR_QUALITY`
-- `UNCERTAIN`
+- `NOT_DOG_SKIN` → `Not a Dog Image` (only when no dog is visible)
+- `SKIN_NOT_VISIBLE` → `Affected Skin Not Visible` (too far away or the affected
+  area is not clearly visible)
+- `NO_VISIBLE_LESIONS` → `No Visible Skin Concerns` (only when dog skin is
+  clearly visible and no obvious lesions are present; this does not rule out
+  disease)
+- `WOUND_OR_INJURY` → `Possible Wound or Injury` (never described as healthy)
+- `POOR_QUALITY` → `Photo Not Clear Enough`
+- `UNCERTAIN` → `Unable to Assess`
 
 The universal owner-facing message is:
 `For best results, capture a clear, well-lit photo of your dog's skin. Keep the area centered and close enough to see the details.`
@@ -455,6 +458,12 @@ clarity only. A photo becomes Valid only on a `SUITABLE` + `ELIGIBLE` +
 `MID_RANGE` and `lesion_visibility: CLEAR`; `NOT_CONFIGURED` and every other
 failure status reject the photo, so the classifier never runs and nothing is
 saved without the gate.
+
+A visible dog whose skin cannot be assessed, for example because fur covers the
+skin or the affected area is out of frame or too distant, must receive
+`SKIN_NOT_VISIBLE` or `UNCERTAIN` rather than `NOT_DOG_SKIN` or
+`NO_VISIBLE_LESIONS`. These non-eligible results do not run the on-device
+classifier.
 
 None of these outcomes runs the classifier or displays a disease prediction.
 

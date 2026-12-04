@@ -12,7 +12,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework import status
 
-from appointments.models import Appointment
+from appointments.models import Appointment, AppointmentStatus
 from appointments.tests.test_owner_booking import (
     OTHER_OWNER_EMAIL,
     OWNER_EMAIL,
@@ -25,11 +25,13 @@ from notifications.models import Notification, NotificationType
 from payments.models import (
     Payment,
     PaymentEvent,
+    PaymentEventType,
+    PaymentKind,
     PaymentMethod,
     PaymentProvider,
     PaymentStatus,
 )
-from payments.services import PaymentService
+from payments.services import PaymentError, PaymentService
 from reports.services import ReportService
 from users.models import StaffPosition, StaffProfile, UserRole
 
@@ -177,6 +179,28 @@ class CheckoutTests(PaymentTestBase):
         self.assertEqual(payment.cln_id_id, self.clinic.cln_id)
         self.assertEqual(payment.own_id_id, self.owner.own_id)
         self.assertEqual(payment.pay_metadata['pet_id'], str(self.pet.pet_id))
+
+    def test_owner_checkout_charges_the_50_percent_down_payment(self):
+        screening = self._create_screening()
+
+        response = self._checkout(
+            self._checkout_payload(screening_id=screening['ais_id']),
+            email=OWNER_EMAIL,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(response.data['amount'], 250.0)
+        self.assertEqual(response.data['kind'], PaymentKind.DOWN_PAYMENT)
+        self.assertEqual(response.data['fee_total'], 500.0)
+        self.assertEqual(response.data['down_payment'], 250.0)
+        self.assertEqual(response.data['balance_due'], 250.0)
+
+        payment = Payment.objects.get(pay_id=response.data['pay_id'])
+        self.assertEqual(payment.pay_amount, Decimal('250.00'))
+        self.assertEqual(payment.pay_kind, PaymentKind.DOWN_PAYMENT)
+        self.assertEqual(payment.pay_metadata['fee_total'], '500.00')
+        self.assertEqual(payment.pay_metadata['down_payment'], '250.00')
+        self.assertEqual(payment.pay_metadata['balance_due'], '250.00')
 
     @override_settings(PAYMENT_MODE='paymongo', PAYMONGO_SECRET_KEY='')
     def test_unconfigured_gateway_returns_503_without_creating_a_payment(self):
@@ -563,6 +587,140 @@ class OwnerBookingGateTests(PaymentTestBase):
         self.assertIsNone(payment.apt_id)
 
 
+class DownPaymentCheckInTests(OwnerBookingGateTests):
+
+    def _patch_status(self, apt_id, status, **extra):
+        return self.client.patch(
+            f'/api/appointments/{apt_id}/',
+            data=json.dumps({'apt_status': status, **extra}),
+            content_type='application/json',
+            **self._auth(RECEPTIONIST_EMAIL),
+        )
+
+    def _down_paid_appointment(self):
+        screening = self._create_screening()
+        checkout = self._checkout(
+            self._checkout_payload(screening_id=screening['ais_id']),
+            email=OWNER_EMAIL,
+        )
+        self.assertEqual(checkout.status_code, status.HTTP_201_CREATED, checkout.data)
+        down_payment = Payment.objects.get(pay_id=checkout.data['pay_id'])
+        confirmed = self._confirm(
+            down_payment.pay_reference,
+            self._token_from(down_payment.pay_checkout_url),
+        )
+        self.assertEqual(confirmed.status_code, status.HTTP_200_OK, confirmed.data)
+
+        booked = self._book_as_owner(
+            pay_id=down_payment.pay_id, screening_id=screening['ais_id'],
+        )
+        self.assertEqual(booked.status_code, status.HTTP_201_CREATED, booked.data)
+        appointment = Appointment.objects.get(apt_id=booked.data['apt_id'])
+
+        self.assertEqual(
+            self._patch_status(appointment.apt_id, 'CONFIRMED').status_code, 200,
+        )
+        appointment = Appointment.objects.get(apt_id=appointment.apt_id)
+        appointment.apt_scheduled_at = (
+            datetime.now(MNL).replace(hour=23, minute=59, second=0, microsecond=0)
+        )
+        appointment.save(update_fields=['apt_scheduled_at'])
+        return appointment, down_payment
+
+    def test_check_in_requires_balance_confirmation(self):
+        appointment, _ = self._down_paid_appointment()
+
+        response = self._patch_status(appointment.apt_id, 'CHECKED_IN')
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data['detail'],
+            'Confirm the remaining balance was paid before checking in.',
+        )
+        appointment.refresh_from_db()
+        self.assertEqual(appointment.apt_status, AppointmentStatus.CONFIRMED)
+        self.assertFalse(
+            Payment.objects.filter(pay_kind=PaymentKind.BALANCE).exists(),
+        )
+
+    def test_check_in_requires_the_balance_method(self):
+        appointment, _ = self._down_paid_appointment()
+
+        response = self._patch_status(
+            appointment.apt_id, 'CHECKED_IN', balance_confirmed=True,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data['detail'], 'Choose how the remaining balance was paid.',
+        )
+
+    def test_check_in_rejects_an_unsupported_balance_method(self):
+        appointment, _ = self._down_paid_appointment()
+
+        response = self._patch_status(
+            appointment.apt_id, 'CHECKED_IN',
+            balance_confirmed=True, balance_method='MAYA',
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            response.data['detail'],
+            'This payment method is not available for the balance.',
+        )
+
+    def test_check_in_records_the_balance_and_completes_the_payment(self):
+        appointment, down_payment = self._down_paid_appointment()
+
+        response = self._patch_status(
+            appointment.apt_id, 'CHECKED_IN',
+            balance_confirmed=True, balance_method=PaymentMethod.GCASH,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        appointment.refresh_from_db()
+        self.assertEqual(appointment.apt_status, AppointmentStatus.CHECKED_IN)
+
+        balance = Payment.objects.get(
+            pay_kind=PaymentKind.BALANCE,
+            pay_metadata__appointment_id=str(appointment.apt_id),
+        )
+        self.assertEqual(balance.pay_amount, Decimal('250.00'))
+        self.assertEqual(balance.pay_status, PaymentStatus.PAID)
+        self.assertEqual(balance.pay_method, PaymentMethod.GCASH)
+        self.assertEqual(balance.pay_provider, PaymentProvider.CASH)
+        self.assertIsNone(balance.apt_id)
+
+        payment_block = response.data['payment']
+        self.assertEqual(payment_block['kind'], PaymentKind.DOWN_PAYMENT)
+        self.assertEqual(payment_block['fee_total'], 500.0)
+        self.assertEqual(payment_block['down_payment'], 250.0)
+        self.assertEqual(payment_block['balance_due'], 0.0)
+        self.assertTrue(payment_block['balance_paid'])
+        self.assertEqual(payment_block['reference_no'], down_payment.pay_reference)
+
+    def test_cancellation_refunds_both_the_down_payment_and_balance(self):
+        appointment, down_payment = self._down_paid_appointment()
+        checked_in = self._patch_status(
+            appointment.apt_id, 'CHECKED_IN',
+            balance_confirmed=True, balance_method=PaymentMethod.CASH,
+        )
+        self.assertEqual(checked_in.status_code, status.HTTP_200_OK, checked_in.data)
+        balance = Payment.objects.get(pay_kind=PaymentKind.BALANCE)
+
+        refunded = PaymentService.refund_for_cancelled_appointment(
+            appointment=appointment,
+            actor_user_id=self.receptionist_user.usr_id,
+            reason='Owner cancelled.',
+        )
+
+        self.assertEqual(len(refunded), 2)
+        down_payment.refresh_from_db()
+        balance.refresh_from_db()
+        self.assertEqual(down_payment.pay_status, PaymentStatus.REFUNDED)
+        self.assertEqual(balance.pay_status, PaymentStatus.REFUNDED)
+
+
 class PaymentReadTests(PaymentTestBase):
 
     def test_owner_can_read_own_payment_only(self):
@@ -578,6 +736,32 @@ class PaymentReadTests(PaymentTestBase):
         self.assertEqual(own.status_code, status.HTTP_200_OK, own.data)
         self.assertEqual(own.data['reference_no'], payment.pay_reference)
         self.assertEqual(other.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_owner_receipt_exposes_refund_details(self):
+        payment = self._pay(email=OWNER_EMAIL)
+        payment.pay_status = PaymentStatus.REFUNDED
+        payment.pay_refunded_at = timezone.now()
+        payment.pay_refund_reason = 'Owner cancelled a rescheduled appointment.'
+        payment.pay_refund_reference = 'RFD-20260101-ABC123'
+        payment.save(update_fields=[
+            'pay_status', 'pay_refunded_at', 'pay_refund_reason',
+            'pay_refund_reference',
+        ])
+
+        response = self.client.get(
+            f'/api/payments/{payment.pay_id}/', **self._auth(OWNER_EMAIL),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data['status'], PaymentStatus.REFUNDED)
+        self.assertEqual(
+            response.data['refund_reference'], 'RFD-20260101-ABC123',
+        )
+        self.assertEqual(
+            response.data['refund_reason'],
+            'Owner cancelled a rescheduled appointment.',
+        )
+        self.assertIsNotNone(response.data['refunded_at'])
 
     def test_owner_cannot_use_the_clinic_list(self):
         response = self.client.get('/api/payments/', **self._auth(OWNER_EMAIL))
@@ -754,6 +938,50 @@ class PaymentReadTests(PaymentTestBase):
             self.assertEqual(
                 response.data['results'][0]['pay_id'], str(payment.pay_id),
             )
+
+
+class PaymentRefundServiceTests(PaymentTestBase):
+
+    def test_refund_records_ledger_fields_and_is_idempotent(self):
+        payment = self._make_payment()
+
+        first = PaymentService.refund(
+            payment=payment,
+            actor_user_id=self.owner_user.usr_id,
+            reason='Goodwill refund',
+        )
+        second = PaymentService.refund(
+            payment=first,
+            actor_user_id=self.owner_user.usr_id,
+            reason='Duplicate retry',
+        )
+
+        self.assertEqual(first.pay_status, PaymentStatus.REFUNDED)
+        self.assertTrue(first.pay_refund_reference.startswith('RFD-'))
+        self.assertEqual(first.pay_refund_reason, 'Goodwill refund')
+        self.assertEqual(
+            second.pay_refund_reference, first.pay_refund_reference,
+        )
+        self.assertEqual(
+            PaymentEvent.objects.filter(
+                pay_id=payment,
+                evt_type=PaymentEventType.REFUNDED,
+            ).count(),
+            1,
+        )
+
+    def test_unpaid_payment_cannot_be_refunded(self):
+        pending = self._owner_checkout()
+
+        with self.assertRaises(PaymentError) as caught:
+            PaymentService.refund(
+                payment=pending,
+                actor_user_id=self.owner_user.usr_id,
+            )
+
+        self.assertEqual(caught.exception.code, 'PAYMENT_NOT_REFUNDABLE')
+        pending.refresh_from_db()
+        self.assertEqual(pending.pay_status, PaymentStatus.PENDING)
 
 
 class PaymentClinicAdminWriteTests(PaymentTestBase):

@@ -66,17 +66,17 @@ const GATE_META: Record<
   NOT_DOG_SKIN: {
     color: '#E67E22',
     icon: 'image-off-outline',
-    title: 'Photo Needs Attention',
+    title: 'Not a Dog Image',
   },
   SKIN_NOT_VISIBLE: {
     color: '#E67E22',
     icon: 'image-off-outline',
-    title: 'Photo Needs Attention',
+    title: 'Affected Skin Not Visible',
   },
   NO_VISIBLE_LESIONS: {
     color: '#27AE60',
     icon: 'check-circle-outline',
-    title: 'Skin Appears Healthy',
+    title: 'No Visible Skin Concerns',
   },
   WOUND_OR_INJURY: {
     color: '#C0392B',

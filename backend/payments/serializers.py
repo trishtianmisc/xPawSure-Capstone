@@ -33,6 +33,10 @@ class PaymentSerializer(serializers.ModelSerializer):
         source='pay_amount', max_digits=10, decimal_places=2,
         coerce_to_string=False, read_only=True,
     )
+    kind = serializers.CharField(source='pay_kind', read_only=True)
+    fee_total = serializers.SerializerMethodField()
+    down_payment = serializers.SerializerMethodField()
+    balance_due = serializers.SerializerMethodField()
     currency = serializers.CharField(source='pay_currency', read_only=True)
     method = serializers.CharField(source='pay_method', read_only=True)
     status = serializers.CharField(source='pay_status', read_only=True)
@@ -43,6 +47,15 @@ class PaymentSerializer(serializers.ModelSerializer):
     failure_reason = serializers.CharField(
         source='pay_failure_reason', read_only=True, allow_null=True,
     )
+    refunded_at = serializers.DateTimeField(
+        source='pay_refunded_at', read_only=True, allow_null=True,
+    )
+    refund_reason = serializers.CharField(
+        source='pay_refund_reason', read_only=True, allow_null=True,
+    )
+    refund_reference = serializers.CharField(
+        source='pay_refund_reference', read_only=True, allow_null=True,
+    )
     owner_name = serializers.SerializerMethodField()
     pet_name = serializers.SerializerMethodField()
     created_at = serializers.DateTimeField(source='pay_created_at', read_only=True)
@@ -52,9 +65,11 @@ class PaymentSerializer(serializers.ModelSerializer):
         model = Payment
         fields = [
             'pay_id', 'reference_no', 'clinic_id', 'owner_id', 'owner_name',
-            'appointment_id', 'pet_name', 'amount', 'currency', 'method',
-            'status', 'provider', 'checkout_url', 'expires_at', 'paid_at',
-            'failure_reason', 'created_at', 'updated_at',
+            'appointment_id', 'pet_name', 'amount', 'kind', 'fee_total',
+            'down_payment', 'balance_due', 'currency', 'method', 'status',
+            'provider', 'checkout_url', 'expires_at', 'paid_at',
+            'failure_reason', 'refunded_at', 'refund_reason',
+            'refund_reference', 'created_at', 'updated_at',
         ]
         read_only_fields = fields
 
@@ -66,3 +81,22 @@ class PaymentSerializer(serializers.ModelSerializer):
 
     def get_pet_name(self, obj):
         return (obj.pay_metadata or {}).get('pet_name')
+
+    @staticmethod
+    def _metadata_amount(obj, key, default):
+        value = (obj.pay_metadata or {}).get(key)
+        if value is None:
+            return float(default)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float(default)
+
+    def get_fee_total(self, obj):
+        return self._metadata_amount(obj, 'fee_total', obj.pay_amount)
+
+    def get_down_payment(self, obj):
+        return self._metadata_amount(obj, 'down_payment', obj.pay_amount)
+
+    def get_balance_due(self, obj):
+        return self._metadata_amount(obj, 'balance_due', 0)

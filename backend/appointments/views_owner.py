@@ -120,6 +120,7 @@ class OwnerVetListView(APIView):
                     'stf_id': str(vet.stf_id),
                     'full_name': f'{vet.usr_id.usr_first_name} {vet.usr_id.usr_last_name}',
                     'email': vet.usr_id.usr_email,
+                    'profile_picture': vet.stf_profile_image or None,
                     'available_count': None,
                 }
                 for vet in VetSlotService.get_clinic_vets(clinic_id=clinic_id)
@@ -141,6 +142,7 @@ class OwnerVetListView(APIView):
                 'stf_id': str(vet.stf_id),
                 'full_name': f'{vet.usr_id.usr_first_name} {vet.usr_id.usr_last_name}',
                 'email': vet.usr_id.usr_email,
+                'profile_picture': vet.stf_profile_image or None,
                 'available_count': count,
             })
 
@@ -471,6 +473,8 @@ class OwnerAppointmentCancelView(APIView):
                 new_status=AppointmentStatus.CANCELLED,
                 user_id=request.user.usr_id,
                 cancellation_reason=reason,
+                refund_on_cancellation=True,
+                ip_address=request.META.get('REMOTE_ADDR'),
             )
         except InvalidTransitionError as e:
             return Response(

@@ -1,3 +1,5 @@
+import io
+import zipfile
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
@@ -7,7 +9,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from ai_screenings.models import AiScreening, Disease, DiseaseSeverity
+from ai_screenings.models import AiScreening, AiScreeningImage, Disease, DiseaseSeverity
 from appointments.models import Appointment, AppointmentStatus, AppointmentType
 from audit_log.models import AuditAction, AuditLog
 from clinics.models import Clinic, ClinicStatus
@@ -108,6 +110,8 @@ class PermissionTests(SuperAdminTestBase):
         ('get', 'super-admin-vaccinations', []),
         ('get', 'super-admin-analytics-accuracy', []),
         ('get', 'super-admin-analytics-diseases', []),
+        ('get', 'super-admin-consultation-outcomes', []),
+        ('post', 'super-admin-consultation-outcomes', []),
     ]
 
     def _resolve_args(self, names):
@@ -219,6 +223,18 @@ class ClinicOverviewTests(SuperAdminTestBase):
         self.assertEqual(data['owners'], 1)
         self.assertEqual(data['pets'], 1)
         self.assertEqual(data['appointments']['total'], 1)
+
+    def test_overview_hides_internal_review_follow_up_status(self):
+        self._make_appointment(status_=AppointmentStatus.REVIEW)
+        self._make_appointment(status_=AppointmentStatus.PENDING)
+
+        url = self._url('super-admin-clinic-overview', str(self.clinic.cln_id))
+        response = self.client.get(url, **self._auth_header(self.super_admin))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['appointments']['total'], 1)
+        self.assertNotIn('REVIEW', response.data['appointments']['by_status'])
+        self.assertEqual(response.data['appointments']['by_status']['PENDING'], 1)
 
     def test_overview_scoped_to_requested_clinic(self):
         other_owner_user = self._make_user('other@sample.com', UserRole.OWNER, 'Other', 'Owner')
@@ -385,6 +401,32 @@ class ClinicAdminManagementTests(SuperAdminTestBase):
         self.assertTrue(self.clinic_admin.usr_must_change_password)
         mock_email.assert_called_once()
 
+    def test_set_password_updates_admin_password_and_revokes_sessions(self, mock_email):
+        old_version = self.clinic_admin.usr_token_version
+        new_password = 'VerySecureAdminPassword123!'
+        url = self._url('super-admin-admin-action', str(self.clinic_admin.usr_id), 'set-password')
+
+        response = self.client.post(
+            url, {'password': new_password}, format='json', **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.clinic_admin.refresh_from_db()
+        self.assertTrue(self.clinic_admin.check_password(new_password))
+        self.assertFalse(self.clinic_admin.usr_must_change_password)
+        self.assertEqual(self.clinic_admin.usr_token_version, old_version + 1)
+        mock_email.assert_not_called()
+
+    def test_set_password_rejects_password_that_fails_requirements(self, mock_email):
+        url = self._url('super-admin-admin-action', str(self.clinic_admin.usr_id), 'set-password')
+        response = self.client.post(
+            url, {'password': 'short'}, format='json', **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.clinic_admin.refresh_from_db()
+        self.assertTrue(self.clinic_admin.check_password(self.password))
+
     def test_resend_credentials_rejects_unknown_user(self, mock_email):
         url = self._url('super-admin-admin-action', '00000000-0000-0000-0000-000000000000', 'resend-credentials')
         response = self.client.post(url, {}, format='json', **self._auth_header(self.super_admin))
@@ -512,6 +554,17 @@ class CrossClinicReadTests(SuperAdminTestBase):
         url = self._url('super-admin-clinic-appointments', str(self.clinic.cln_id))
         response = self.client.get(url, **self._auth_header(self.super_admin))
         self.assertEqual(response.data['total'], 1)
+
+    def test_appointments_listing_excludes_internal_review_follow_ups(self):
+        self._make_appointment(status_=AppointmentStatus.REVIEW)
+        self._make_appointment(status_=AppointmentStatus.PENDING)
+
+        url = self._url('super-admin-clinic-appointments', str(self.clinic.cln_id))
+        response = self.client.get(url, **self._auth_header(self.super_admin))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total'], 1)
+        self.assertEqual(response.data['results'][0]['status'], 'PENDING')
 
     def test_drilldown_returns_404_for_unknown_clinic(self):
         for name in (
@@ -974,6 +1027,175 @@ class AccuracyReportTests(SuperAdminTestBase):
             **self._auth_header(self.super_admin),
         )
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class ConsultationOutcomeReportTests(SuperAdminTestBase):
+
+    def setUp(self):
+        super().setUp()
+        self.disease = Disease.objects.get(dis_code='MANGE')
+        self.fungal = Disease.objects.get(dis_code='FUNGAL')
+
+    def _make_case(self, *, diagnosis='Mange', matched=True, image=True, clinic=None, prediction=None):
+        appointment = Appointment.objects.create(
+            pet_id=self.pet,
+            cln_id=clinic or self.clinic,
+            stf_id=self.vet_profile if clinic in (None, self.clinic) else None,
+            apt_type=AppointmentType.CONSULTATION,
+            apt_status=AppointmentStatus.COMPLETED,
+            apt_scheduled_at=timezone.now(),
+            apt_created_by=self.owner_user,
+        )
+        consultation = Consultation.objects.create(
+            apt_id=appointment,
+            stf_id=self.vet_profile,
+            con_diagnosis=diagnosis,
+        )
+        screening = AiScreening.objects.create(
+            pet_id=self.pet,
+            dis_id=prediction or self.disease,
+            usr_id=self.owner_user,
+            con_id=consultation,
+            ais_confidence=Decimal('88.50'),
+            ais_model_version='tfjs-v2',
+            ais_is_correct=matched,
+            ais_compared_diagnosis=diagnosis,
+            ais_compared_at=timezone.now(),
+        )
+        if image:
+            AiScreeningImage.objects.create(
+                ais_id=screening,
+                asi_url='https://storage.test/screening.jpg',
+                asi_storage_path=f'screenings/{screening.ais_id}.jpg',
+                asi_content_type='image/jpeg',
+                asi_size_bytes=4,
+                asi_sha256='a' * 64,
+            )
+        return screening
+
+    def _outcomes_url(self):
+        return self._url('super-admin-consultation-outcomes')
+
+    def test_lists_only_supported_compared_cases_with_images(self):
+        included = self._make_case(diagnosis='Mange')
+        self._make_case(diagnosis='Other', matched=False)
+        self._make_case(diagnosis='Mange', matched=False, image=False)
+
+        response = self.client.get(
+            self._outcomes_url(),
+            {'disease_code': 'MANGE', 'outcome': 'matched'},
+            **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total'], 1)
+        row = response.data['results'][0]
+        self.assertEqual(row['screening_id'], str(included.ais_id))
+        self.assertEqual(row['ai_prediction'], 'Mange')
+        self.assertEqual(row['vet_diagnosis'], 'Mange')
+        self.assertEqual(row['outcome'], 'matched')
+        self.assertNotIn('claude', row)
+
+    def test_not_matched_filter(self):
+        included = self._make_case(diagnosis='Mange', matched=False, prediction=self.fungal)
+        self._make_case(diagnosis='Mange', matched=True)
+
+        response = self.client.get(
+            self._outcomes_url(),
+            {'outcome': 'not_matched'},
+            **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total'], 1)
+        row = response.data['results'][0]
+        self.assertEqual(row['screening_id'], str(included.ais_id))
+        self.assertEqual(row['ai_prediction'], 'Fungal')
+        self.assertEqual(row['vet_diagnosis'], 'Mange')
+
+    def test_other_vet_diagnoses_are_grouped_as_not_matched(self):
+        other = self._make_case(
+            diagnosis='Canine sebaceous adenitis',
+            matched=True,
+            prediction=self.fungal,
+        )
+
+        response = self.client.get(
+            self._outcomes_url(),
+            {'disease_code': 'OTHER', 'outcome': 'not_matched'},
+            **self._auth_header(self.super_admin),
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['total'], 1)
+        row = response.data['results'][0]
+        self.assertEqual(row['screening_id'], str(other.ais_id))
+        self.assertEqual(row['vet_diagnosis'], 'Canine sebaceous adenitis')
+        self.assertEqual(row['outcome'], 'not_matched')
+
+        matched = self.client.get(
+            self._outcomes_url(),
+            {'disease_code': 'OTHER', 'outcome': 'matched'},
+            **self._auth_header(self.super_admin),
+        )
+        self.assertEqual(matched.status_code, status.HTTP_200_OK)
+        self.assertEqual(matched.data['total'], 0)
+
+    @patch('super_admin.services.read_stored_screening_image', return_value=b'jpeg')
+    def test_download_contains_images_and_manifest_for_selected_disease(self, mock_read):
+        self._make_case(diagnosis='Mange', matched=False, prediction=self.fungal)
+        self._make_case(diagnosis='Fungal', matched=False, prediction=self.fungal)
+        url = f'{self._outcomes_url()}?disease_code=MANGE&outcome=not_matched'
+
+        response = self.client.post(url, **self._auth_header(self.super_admin))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response['Content-Type'], 'application/zip')
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            self.assertEqual(len(archive.namelist()), 2)
+            self.assertIn('manifest.csv', archive.namelist())
+            self.assertTrue(archive.namelist()[0].startswith('images/'))
+            manifest = archive.read('manifest.csv').decode()
+            self.assertIn('Mange', manifest)
+            self.assertIn('Fungal', manifest)  # AI prediction may differ from the selected vet diagnosis.
+        mock_read.assert_called_once()
+        self.assertTrue(AuditLog.objects.filter(adl_action=AuditAction.EXPORT_REPORT).exists())
+
+    @patch('super_admin.services.read_stored_screening_image', return_value=b'jpeg')
+    def test_other_skin_disease_can_be_downloaded_as_not_matched(self, mock_read):
+        self._make_case(
+            diagnosis='Canine sebaceous adenitis',
+            matched=True,
+            prediction=self.fungal,
+        )
+        url = f'{self._outcomes_url()}?disease_code=OTHER&outcome=not_matched'
+
+        response = self.client.post(url, **self._auth_header(self.super_admin))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            manifest = archive.read('manifest.csv').decode()
+            self.assertIn('Canine sebaceous adenitis', manifest)
+            self.assertIn('not_matched', manifest)
+        mock_read.assert_called_once()
+
+    def test_rejects_unsupported_download_disease(self):
+        response = self.client.post(
+            f'{self._outcomes_url()}?disease_code=UNKNOWN&outcome=matched',
+            **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @patch('super_admin.services.MAX_OUTCOME_EXPORT_IMAGES', 0)
+    def test_export_limit_returns_payload_too_large(self):
+        self._make_case()
+
+        response = self.client.post(
+            f'{self._outcomes_url()}?disease_code=MANGE&outcome=matched',
+            **self._auth_header(self.super_admin),
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
 
 
 class DiseaseReportTests(SuperAdminTestBase):

@@ -2,9 +2,10 @@ import { useState, type ReactNode } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 
 import { useAppointmentDetail, useUpdateAppointmentStatus } from '../hooks/useAppointments'
-import { usePaymentsByAppointment } from '../../payments/hooks/usePayments'
 import { PaymentStatusBadge } from '../../payments/components/PaymentStatusBadge'
+import type { PaymentMethod } from '../../payments/types/payment.types'
 import { AppointmentStatusBadge } from '../components/AppointmentStatusBadge'
+import { CheckInPaymentModal } from '../components/CheckInPaymentModal'
 import { DetailLoadError } from '../components/DetailLoadError'
 import { FollowUpReviewCard } from '../components/FollowUpReviewCard'
 import { VetRequestCard } from '../components/VetRequestCard'
@@ -91,12 +92,11 @@ export function AppointmentDetailPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
   const { data: appointment, isLoading, error, refetch, isFetching } = useAppointmentDetail(id ?? '')
-  const { data: payments, isLoading: paymentsLoading } = usePaymentsByAppointment(id ?? '')
-  const payment = payments?.results?.[0]
   const updateStatus = useUpdateAppointmentStatus()
   const [showCancelModal, setShowCancelModal] = useState(false)
   const [cancelReason, setCancelReason] = useState('')
   const [showNoShowModal, setShowNoShowModal] = useState(false)
+  const [showCheckInModal, setShowCheckInModal] = useState(false)
   // Client clock for past-due action gating; captured once on mount because
   // impure time reads are not allowed during render. Backend remains
   // authoritative — stale client time can only over/under-gate, never bypass.
@@ -123,6 +123,9 @@ export function AppointmentDetailPage() {
     )
   }
 
+  const payment = appointment.payment ?? undefined
+  const aptId = appointment.apt_id
+
   function handleStatusChange(newStatus: string) {
     if (newStatus === 'CANCELLED') {
       setShowCancelModal(true)
@@ -132,7 +135,23 @@ export function AppointmentDetailPage() {
       setShowNoShowModal(true)
       return
     }
+    if (newStatus === 'CHECKED_IN') {
+      setShowCheckInModal(true)
+      return
+    }
     updateStatus.mutate({ aptId, status: newStatus })
+  }
+
+  function handleCheckIn(method: PaymentMethod) {
+    updateStatus.mutate(
+      {
+        aptId,
+        status: 'CHECKED_IN',
+        balanceConfirmed: true,
+        balanceMethod: method,
+      },
+      { onSuccess: () => setShowCheckInModal(false) },
+    )
   }
 
   function handleNoShow() {
@@ -170,7 +189,6 @@ export function AppointmentDetailPage() {
     appointment.apt_status === 'CHECKED_IN'
   const canNoShow = appointment.apt_status === 'CONFIRMED' && isPast
 
-  const aptId = appointment.apt_id
   const petSubtitle = appointment.pet_breed ?? labelize(appointment.pet_sex)
   // A recorded payment already renders its own status badge, so this fallback
   // only covers appointments that still owe a payment or await scheduling.
@@ -327,9 +345,7 @@ export function AppointmentDetailPage() {
           >
             <div className="flex items-center justify-between gap-3">
               <p className="text-sm text-stone-600 dark:text-stone-300">Payment</p>
-              {paymentsLoading ? (
-                <span className="text-xs text-stone-400">Loading…</span>
-              ) : payment ? (
+              {payment ? (
                 <PaymentStatusBadge status={payment.status} />
               ) : pendingPaymentLabel ? (
                 <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${paymentClasses}`}>
@@ -342,34 +358,56 @@ export function AppointmentDetailPage() {
             </div>
 
             <div className="mt-4">
-              <p className="text-xs text-stone-500 dark:text-stone-400">Amount</p>
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                {payment?.kind === 'DOWN_PAYMENT' ? 'Down payment' : 'Amount paid'}
+              </p>
               <p className="mt-0.5 text-3xl font-bold leading-tight tabular-nums text-stone-900 dark:text-stone-50">
-                {payment ? `₱${Number(payment.amount).toFixed(2)}` : '—'}
+                {payment ? `\u20B1${Number(payment.amount).toFixed(2)}` : '�?"'}
               </p>
             </div>
 
             <dl className="mt-5 space-y-3 border-t border-black/10 pt-4 dark:border-white/10">
-              <DetailLine label="Receipt">
-                {payment ? (
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="font-mono text-xs">{payment.reference_no}</span>
-                  </span>
-                ) : (
-                  '—'
-                )}
-              </DetailLine>
-              <DetailLine label="Method">
-                {payment ? (
-                  <span className="inline-block rounded-full bg-white/70 px-2.5 py-0.5 text-xs font-semibold dark:bg-stone-900/40">
-                    {payment.method}
-                  </span>
-                ) : (
-                  '—'
-                )}
-              </DetailLine>
-              <DetailLine label="Paid at">
-                {payment?.paid_at ? formatDateTime(payment.paid_at) : '—'}
-              </DetailLine>
+              {payment?.status === 'REFUNDED' ? (
+                <DetailLine label="Refunded at">
+                  {payment.refunded_at ? formatDateTime(payment.refunded_at) : '�?"'}
+                </DetailLine>
+              ) : (
+                <>
+                  {payment && (
+                    <DetailLine label="Fee total">
+                      {`\u20B1${Number(payment.fee_total).toFixed(2)}`}
+                    </DetailLine>
+                  )}
+                  {payment?.kind === 'DOWN_PAYMENT' && (
+                    <DetailLine label="Balance due">
+                      {payment.balance_paid
+                        ? 'Paid at check-in'
+                        : `\u20B1${Number(payment.balance_due).toFixed(2)}`}
+                    </DetailLine>
+                  )}
+                  <DetailLine label="Receipt">
+                    {payment ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="font-mono text-xs">{payment.reference_no}</span>
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </DetailLine>
+                  <DetailLine label="Method">
+                    {payment ? (
+                      <span className="inline-block rounded-full bg-white/70 px-2.5 py-0.5 text-xs font-semibold dark:bg-stone-900/40">
+                        {payment.method}
+                      </span>
+                    ) : (
+                      '—'
+                    )}
+                  </DetailLine>
+                  <DetailLine label="Paid at">
+                    {payment?.paid_at ? formatDateTime(payment.paid_at) : '—'}
+                  </DetailLine>
+                </>
+              )}
             </dl>
           </div>
         </div>
@@ -504,6 +542,14 @@ export function AppointmentDetailPage() {
           </div>
         </div>
       )}
+
+      <CheckInPaymentModal
+        open={showCheckInModal}
+        onClose={() => setShowCheckInModal(false)}
+        onConfirm={handleCheckIn}
+        isPending={updateStatus.isPending}
+        petName={appointment.pet_name}
+      />
 
       {/* No-Show Confirmation Modal */}
       {showNoShowModal && (

@@ -6,18 +6,27 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import QRCode from 'react-native-qrcode-svg'
 
 import { ConfirmDialog } from '../../../src/components/ConfirmDialog'
+import { XPawBottomSheet } from '../../../src/components/XPawBottomSheet'
 import { useAuth } from '../../../src/context/AuthContext'
 import { useTheme, type AppColors } from '../../../src/context/ThemeContext'
 import { apiErrorMessage } from '../../../src/utils/error'
 import { font } from '../../../src/theme/typography'
 import { usePullToRefresh } from '../../../src/hooks/usePullToRefresh'
 import { useConsultations } from '../../records/hooks/useConsultations'
+import { usePrescriptions } from '../../records/hooks/usePrescriptions'
 import { useVaccinations } from '../../records/hooks/useVaccinations'
 import { useScreenings } from '../../screening/hooks/useScreenings'
+import { PetQrImageDocument } from '../components/PetQrImageDocument'
 import { PetRecordSection } from '../components/PetRecordSection'
-import { ConsultationRow, ScreeningRow, VaccinationRow } from '../components/PetRecordRows'
+import {
+  ConsultationRow,
+  PrescriptionRow,
+  ScreeningRow,
+  VaccinationRow,
+} from '../components/PetRecordRows'
 import { useDeletePet } from '../hooks/useDeletePet'
 import { usePet } from '../hooks/usePet'
+import { useQrImageDownload } from '../hooks/useQrImageDownload'
 import { buildPetPublicUrl } from '../utils/qr'
 
 function computeAge(birthDate: string | null): string {
@@ -54,21 +63,29 @@ export default function PetProfileScreen() {
   const deletePet = useDeletePet(user?.id ?? '')
   const vaccinations = useVaccinations(pet?.id, !!pet)
   const consultations = useConsultations(pet?.id, !!pet)
+  const prescriptions = usePrescriptions(pet?.id, !!pet)
   const screenings = useScreenings(pet?.id, !!pet)
   const refreshPetProfile = useCallback(
     () => Promise.all([
       refetchPet(),
       vaccinations.refetch(),
       consultations.refetch(),
+      prescriptions.refetch(),
       screenings.refetch(),
     ]),
-    [consultations.refetch, refetchPet, screenings.refetch, vaccinations.refetch],
+    [consultations.refetch, prescriptions.refetch, refetchPet, screenings.refetch, vaccinations.refetch],
   )
   const { refreshing, onRefresh } = usePullToRefresh(refreshPetProfile)
   const styles = useMemo(() => createStyles(colors), [colors])
   const insets = useSafeAreaInsets()
   const scrollViewRef = useRef<ScrollView>(null)
   const qrSectionY = useRef(0)
+  const qrImageRef = useRef<View>(null)
+  const [qrSavedVisible, setQrSavedVisible] = useState(false)
+  const handleQrSaved = useCallback(() => setQrSavedVisible(true), [])
+  const { download: downloadQrImage, isDownloading: isDownloadingQr } = useQrImageDownload({
+    onSaved: handleQrSaved,
+  })
   const [confirmVisible, setConfirmVisible] = useState(false)
   const publicProfileUrl = pet ? buildPetPublicUrl(pet.qr_code || pet.id) : null
 
@@ -256,6 +273,30 @@ export default function PetProfileScreen() {
               </Text>
             )}
           </View>
+          {publicProfileUrl && (
+            <Pressable
+              accessibilityHint="Saves a PNG copy to your photo library."
+              accessibilityLabel={`Download ${pet.name}'s QR code as an image`}
+              accessibilityRole="button"
+              accessibilityState={{ busy: isDownloadingQr, disabled: isDownloadingQr }}
+              disabled={isDownloadingQr}
+              onPress={() => void downloadQrImage(qrImageRef)}
+              style={({ pressed }) => [
+                styles.qrDownloadButton,
+                pressed && !isDownloadingQr && styles.qrDownloadButtonPressed,
+                isDownloadingQr && styles.qrDownloadButtonDisabled,
+              ]}
+            >
+              {isDownloadingQr ? (
+                <ActivityIndicator color={colors.inverse} size="small" />
+              ) : (
+                <MaterialCommunityIcons color={colors.inverse} name="download" size={20} />
+              )}
+              <Text style={styles.qrDownloadButtonText}>
+                {isDownloadingQr ? 'Saving image...' : 'Download as Image'}
+              </Text>
+            </Pressable>
+          )}
         </View>
 
         <PetRecordSection
@@ -274,7 +315,10 @@ export default function PetProfileScreen() {
             onPress: () => router.push(`/(owner)/records/vaccinations/new?petId=${pet.id}`),
           }}
           seeAllLabel="See all"
-          onSeeAll={() => router.push('/(owner)/records?tab=vaccinations')}
+          onSeeAll={() => router.push({
+            pathname: '/(owner)/records',
+            params: { tab: 'vaccinations', petId: pet.id, petName: pet.name },
+          })}
         >
           {(vaccinations.data ?? []).slice(0, 3).map((record) => (
             <VaccinationRow
@@ -286,20 +330,45 @@ export default function PetProfileScreen() {
         </PetRecordSection>
 
         <PetRecordSection
-          title="Medical Notes"
+          title="Consultation Records"
           isLoading={consultations.isLoading}
           isError={consultations.isError}
           itemCount={(consultations.data ?? []).length}
-          emptyIcon="note-text-outline"
-          emptyText="No medical notes yet."
+          emptyIcon="stethoscope"
+          emptyText="No consultation records yet."
           seeAllLabel="See all"
-          onSeeAll={() => router.push('/(owner)/records?tab=consultations')}
+          onSeeAll={() => router.push({
+            pathname: '/(owner)/records',
+            params: { tab: 'consultations', petId: pet.id, petName: pet.name },
+          })}
         >
           {(consultations.data ?? []).slice(0, 3).map((record) => (
             <ConsultationRow
               key={record.id}
               record={record}
               onPress={() => router.push(`/(owner)/records/consultations/${record.id}`, { withAnchor: true })}
+            />
+          ))}
+        </PetRecordSection>
+
+        <PetRecordSection
+          title="Medication Records"
+          isLoading={prescriptions.isLoading}
+          isError={prescriptions.isError}
+          itemCount={(prescriptions.data ?? []).length}
+          emptyIcon="pill"
+          emptyText="No medication records yet."
+          seeAllLabel="See all"
+          onSeeAll={() => router.push({
+            pathname: '/(owner)/records',
+            params: { tab: 'prescriptions', petId: pet.id, petName: pet.name },
+          })}
+        >
+          {(prescriptions.data ?? []).slice(0, 3).map((record) => (
+            <PrescriptionRow
+              key={record.id}
+              record={record}
+              onPress={() => router.push(`/(owner)/records/prescriptions/${record.id}`, { withAnchor: true })}
             />
           ))}
         </PetRecordSection>
@@ -317,7 +386,10 @@ export default function PetProfileScreen() {
           }}
           seeAllLabel="See all"
           onSeeAll={() =>
-            router.push({ pathname: '/(owner)/screenings', params: { petId: pet.id } })
+            router.push({
+              pathname: '/(owner)/screenings',
+              params: { petId: pet.id, petName: pet.name },
+            })
           }
         >
           {(screenings.data?.results ?? []).slice(0, 3).map((screening) => (
@@ -358,6 +430,31 @@ export default function PetProfileScreen() {
 
         <View style={styles.spacer} />
       </ScrollView>
+
+      {publicProfileUrl && (
+        <View
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          pointerEvents="none"
+          style={styles.qrImageStage}
+        >
+          <View ref={qrImageRef} collapsable={false}>
+            <PetQrImageDocument pet={pet} publicProfileUrl={publicProfileUrl} />
+          </View>
+        </View>
+      )}
+
+      <XPawBottomSheet
+        visible={qrSavedVisible}
+        icon="check-bold"
+        title="QR code saved"
+        message={`${pet.name}'s QR code was saved to your photo library.`}
+        onClose={() => setQrSavedVisible(false)}
+        primaryAction={{
+          label: 'Done',
+          onPress: () => setQrSavedVisible(false),
+        }}
+      />
 
       {pet && (
         <ConfirmDialog
@@ -574,6 +671,27 @@ const createStyles = (colors: AppColors) => StyleSheet.create({
     marginTop: 12,
     textAlign: 'center',
   },
+  qrDownloadButton: {
+    alignItems: 'center',
+    backgroundColor: colors.primary,
+    borderRadius: 12,
+    flexDirection: 'row',
+    gap: 8,
+    height: 44,
+    justifyContent: 'center',
+    marginTop: 12,
+  },
+  qrDownloadButtonPressed: {
+    opacity: 0.85,
+  },
+  qrDownloadButtonDisabled: {
+    opacity: 0.6,
+  },
+  qrDownloadButtonText: {
+    ...font.bold,
+    color: colors.inverse,
+    fontSize: 14,
+  },
 
   deleteButton: {
     alignItems: 'center',
@@ -652,5 +770,10 @@ const createStyles = (colors: AppColors) => StyleSheet.create({
 
   spacer: {
     height: 32,
+  },
+  qrImageStage: {
+    left: -10000,
+    position: 'absolute',
+    top: 0,
   },
 })

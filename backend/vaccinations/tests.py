@@ -1,8 +1,10 @@
 import json
 import uuid
-from datetime import timedelta
+from datetime import date, datetime, timedelta
+from unittest import mock
+from zoneinfo import ZoneInfo
 
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
 from appointments.models import Appointment, AppointmentStatus, AppointmentType
@@ -13,6 +15,14 @@ from owners.models import OwnerProfile
 from pets.models import Breed, Pet, Sex
 from users.models import StaffPosition, StaffProfile, User, UserRole
 from vaccinations.models import VaccinationRecord, VaccinationRoute
+from vaccinations.services import (
+    CLINIC_REMINDER_TITLE,
+    clinic_reminder_message,
+    clinic_reminder_stage,
+    vaccination_due_status,
+    vaccination_reminder_message,
+    vaccination_reminder_title,
+)
 
 PASSWORD = 'TestPass123!'
 OWNER_EMAIL = 'vacowner@example.com'
@@ -571,3 +581,95 @@ class VaccinationDeleteTests(VaccinationWriteTestMixin, VaccinationBase):
         )
         self.assertEqual(response.status_code, 403)
         self.assertTrue(VaccinationRecord.objects.filter(vac_id=created.data['id']).exists())
+
+
+class VaccinationDueStatusTests(TestCase):
+
+    def test_due_soon_boundary_is_exactly_fourteen_days_ahead(self):
+        today = timezone.localdate()
+        self.assertEqual(vaccination_due_status(today + timedelta(days=14)), 'DUE_SOON')
+        self.assertEqual(vaccination_due_status(today + timedelta(days=15)), None)
+
+    def test_due_today_counts_as_due_soon(self):
+        self.assertEqual(vaccination_due_status(timezone.localdate()), 'DUE_SOON')
+
+    def test_overdue_window_is_ninety_days(self):
+        today = timezone.localdate()
+        self.assertEqual(vaccination_due_status(today - timedelta(days=1)), 'OVERDUE')
+        self.assertEqual(vaccination_due_status(today - timedelta(days=90)), 'OVERDUE')
+        self.assertEqual(vaccination_due_status(today - timedelta(days=91)), None)
+
+    def test_no_due_date_has_no_stage(self):
+        self.assertIsNone(vaccination_due_status(None))
+
+    def test_default_clock_is_the_manila_calendar_day(self):
+        manila_today = datetime.now(ZoneInfo('Asia/Manila')).date()
+        self.assertEqual(timezone.localdate(), manila_today)
+
+    def test_stage_comes_from_the_manila_localdate_helper(self):
+        with mock.patch(
+            'vaccinations.services.timezone.localdate',
+            return_value=date(2026, 3, 1),
+        ):
+            self.assertEqual(vaccination_due_status(date(2026, 3, 15)), 'DUE_SOON')
+            self.assertEqual(vaccination_due_status(date(2026, 3, 16)), None)
+            self.assertEqual(vaccination_due_status(date(2026, 3, 1)), 'DUE_SOON')
+            self.assertEqual(vaccination_due_status(date(2026, 2, 28)), 'OVERDUE')
+            self.assertEqual(vaccination_due_status(date(2025, 12, 1)), 'OVERDUE')
+            self.assertEqual(vaccination_due_status(date(2025, 11, 30)), None)
+
+
+class VaccinationReminderCopyTests(TestCase):
+
+    def test_titles_by_stage(self):
+        self.assertEqual(vaccination_reminder_title('DUE_SOON'), 'Vaccination Due Soon')
+        self.assertEqual(vaccination_reminder_title('OVERDUE'), 'Vaccination Overdue')
+        self.assertIsNone(vaccination_reminder_title(None))
+
+    def test_message_carries_pet_vaccine_and_absolute_date(self):
+        message = vaccination_reminder_message('Rex', 'Rabies', date(2026, 12, 15))
+        self.assertEqual(
+            message,
+            "Rex's Rabies is due on 2026-12-15, based on the next due "
+            'date in the record. Book an appointment to stay up to date.',
+        )
+
+
+class VaccinationClinicReminderTests(SimpleTestCase):
+
+    def test_title_is_clinic_reminder(self):
+        self.assertEqual(CLINIC_REMINDER_TITLE, 'Clinic reminder')
+
+    def test_message_names_clinic_pet_vaccine_and_date(self):
+        message = clinic_reminder_message('Clinic A', 'Rex', 'Rabies', date(2026, 6, 5))
+        self.assertEqual(
+            message,
+            "Clinic A reminds you: Rex's Rabies is due on 2026-06-05. "
+            'Please book an appointment.',
+        )
+
+    def test_stage_is_derived_from_the_created_at_day_in_manila(self):
+        # 2026-06-01T16:30Z is already 2026-06-02 in Manila (UTC+8), so every
+        # stage below differs from what UTC-date math would produce.
+        created = datetime(2026, 6, 1, 16, 30, tzinfo=ZoneInfo('UTC'))
+        self.assertEqual(clinic_reminder_stage(created, date(2026, 6, 2)), 'DUE_SOON')
+        self.assertEqual(clinic_reminder_stage(created, date(2026, 6, 16)), 'DUE_SOON')
+        self.assertIsNone(clinic_reminder_stage(created, date(2026, 6, 17)))
+        self.assertEqual(clinic_reminder_stage(created, date(2026, 6, 1)), 'OVERDUE')
+
+    def test_derived_stage_covers_both_stages_for_one_creation_day(self):
+        created = datetime(2026, 6, 1, 4, 0, tzinfo=ZoneInfo('UTC'))
+        self.assertEqual(clinic_reminder_stage(created, date(2026, 6, 5)), 'DUE_SOON')
+        self.assertEqual(clinic_reminder_stage(created, date(2026, 5, 30)), 'OVERDUE')
+        self.assertIsNone(clinic_reminder_stage(created, date(2026, 2, 20)))
+
+    def test_editing_the_due_date_changes_the_derived_stage_of_an_old_reminder(self):
+        created = timezone.now()
+        today = timezone.localdate()
+        self.assertEqual(
+            clinic_reminder_stage(created, today + timedelta(days=5)), 'DUE_SOON',
+        )
+        edited_due = today - timedelta(days=2)
+        self.assertEqual(
+            clinic_reminder_stage(created, edited_due), 'OVERDUE',
+        )

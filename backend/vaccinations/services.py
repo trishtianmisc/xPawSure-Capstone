@@ -1,14 +1,81 @@
 import unicodedata
 import uuid as uuid_lib
+from datetime import timedelta
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
+from django.utils import timezone
 
 from audit_log.models import AuditAction
 from audit_log.services import AuditService
 from owners.models import OwnerProfile
 from pets.models import Pet
 from vaccinations.models import VaccinationRecord, VaccinationSource
+
+VACCINATION_DUE_SOON_DAYS = 14
+VACCINATION_OVERDUE_LOOKBACK_DAYS = 90
+
+VACCINATION_STAGE_DUE_SOON = 'DUE_SOON'
+VACCINATION_STAGE_OVERDUE = 'OVERDUE'
+
+
+def vaccination_due_status(next_due, today=None):
+    """Stage of a next-due date in clinic-local (Asia/Manila) calendar time.
+
+    DUE_SOON: today <= due <= today + 14 days.
+    OVERDUE:  today - 90 days <= due < today.
+    Otherwise (including no due date): None.
+    """
+    if next_due is None:
+        return None
+    if today is None:
+        today = timezone.localdate()
+    if today <= next_due <= today + timedelta(days=VACCINATION_DUE_SOON_DAYS):
+        return VACCINATION_STAGE_DUE_SOON
+    if today - timedelta(days=VACCINATION_OVERDUE_LOOKBACK_DAYS) <= next_due < today:
+        return VACCINATION_STAGE_OVERDUE
+    return None
+
+
+def vaccination_reminder_title(stage):
+    if stage == VACCINATION_STAGE_DUE_SOON:
+        return 'Vaccination Due Soon'
+    if stage == VACCINATION_STAGE_OVERDUE:
+        return 'Vaccination Overdue'
+    return None
+
+
+def vaccination_reminder_message(pet_name, vaccine, due_date):
+    return (
+        f'{pet_name}\'s {vaccine} is due on {due_date:%Y-%m-%d}, '
+        'based on the next due date in the record. '
+        'Book an appointment to stay up to date.'
+    )
+
+
+CLINIC_REMINDER_TITLE = 'Clinic reminder'
+
+
+def clinic_reminder_message(clinic_name, pet_name, vaccine, due_date):
+    return (
+        f'{clinic_name} reminds you: {pet_name}\'s {vaccine} '
+        f'is due on {due_date:%Y-%m-%d}. Please book an appointment.'
+    )
+
+
+def clinic_reminder_stage(created_at, next_due):
+    """Stage a clinic-sent reminder was created in.
+
+    Derived from the notification's timestamp (clinic-local calendar day)
+    and the record's next due date, so dedup and history stay per-stage
+    without a stored stage column.
+
+    Edge case: editing a record's next due date after the reminder was
+    sent changes the stage derived for that old reminder, because it is
+    recomputed from the new due date.
+    """
+    today = timezone.localtime(created_at).date()
+    return vaccination_due_status(next_due, today=today)
 
 
 class VaccinationImmutableError(Exception):

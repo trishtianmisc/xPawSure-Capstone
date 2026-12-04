@@ -251,6 +251,7 @@ export default function ScreeningDetailsScreen() {
               rows={symptomRows}
               answeredCount={symptomRows.length}
               totalQuestions={KNOWLEDGE.questions.length}
+              collapsible={true}
             />
 
             {/* Important AI screening disclaimer for users. */}

@@ -1,6 +1,8 @@
 import { useState } from 'react'
 
 import { Modal } from '../../../components/ui/Modal'
+import type { PaymentMethod } from '../../payments/types/payment.types'
+import { CheckInPaymentModal } from './CheckInPaymentModal'
 import {
   CLINIC_TIME_ZONE,
   formatDateLong,
@@ -45,6 +47,7 @@ export function QuickStatusAction({
 }: QuickStatusActionProps) {
   const updateStatus = useUpdateAppointmentStatus()
   const [showNoShowModal, setShowNoShowModal] = useState(false)
+  const [showCheckInModal, setShowCheckInModal] = useState(false)
   // Client clock for past-due action gating; captured once on mount because
   // impure time reads are not allowed during render. Backend remains
   // authoritative — stale client time can only over/under-gate, never bypass.
@@ -61,6 +64,18 @@ export function QuickStatusAction({
   const canConfirm = status === 'PENDING' && !isPast
   const canCheckIn = allowCheckIn && status === 'CONFIRMED' && !pastBeyondGrace
   const canNoShow = allowNoShow && status === 'CONFIRMED'
+
+  function handleCheckIn(method: PaymentMethod) {
+    updateStatus.mutate(
+      {
+        aptId,
+        status: 'CHECKED_IN',
+        balanceConfirmed: true,
+        balanceMethod: method,
+      },
+      { onSuccess: () => setShowCheckInModal(false) },
+    )
+  }
 
   if (!canConfirm && !canCheckIn && !canNoShow) return null
 
@@ -85,7 +100,7 @@ export function QuickStatusAction({
               ? `Check-in opens on ${formatDateLong(scheduledAt, CLINIC_TIME_ZONE)}`
               : undefined
           }
-          onClick={() => updateStatus.mutate({ aptId, status: 'CHECKED_IN' })}
+          onClick={() => setShowCheckInModal(true)}
           className={CHECK_IN_CLASS}
         >
           Check in
@@ -132,6 +147,12 @@ export function QuickStatusAction({
           </button>
         </div>
       </Modal>
+      <CheckInPaymentModal
+        open={showCheckInModal}
+        onClose={() => setShowCheckInModal(false)}
+        onConfirm={handleCheckIn}
+        isPending={busy}
+      />
     </div>
   )
 }

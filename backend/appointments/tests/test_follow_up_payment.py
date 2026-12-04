@@ -79,14 +79,20 @@ class FollowUpPaymentTests(FollowUpFlowBase):
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
         self.assertEqual(response.data['status'], PaymentStatus.PENDING)
-        self.assertEqual(response.data['amount'], 500.0)
+        self.assertEqual(response.data['amount'], 250.0)
+        self.assertEqual(response.data['kind'], 'DOWN_PAYMENT')
+        self.assertEqual(response.data['fee_total'], 500.0)
+        self.assertEqual(response.data['balance_due'], 250.0)
         self.assertIsNone(response.data['appointment_id'])
         self.assertTrue(response.data['checkout_url'])
 
         payment = Payment.objects.get(pay_id=response.data['pay_id'])
         self.assertIsNone(payment.apt_id_id)
+        self.assertEqual(payment.pay_kind, 'DOWN_PAYMENT')
         self.assertEqual(payment.pay_metadata['appointment_id'], str(follow_up.apt_id))
         self.assertEqual(payment.pay_metadata['booking_channel'], 'owner_follow_up')
+        self.assertEqual(payment.pay_metadata['fee_total'], '500.00')
+        self.assertEqual(payment.pay_metadata['balance_due'], '250.00')
 
         list_response = self.client.get(
             '/api/owner/payments/',

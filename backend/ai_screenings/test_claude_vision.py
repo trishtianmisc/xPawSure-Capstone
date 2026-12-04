@@ -15,9 +15,10 @@ from ai_screenings.claude_service import (
     FINDINGS_TOOL,
     SCREENING_MESSAGES,
     TOOL_NAME,
+    MalformedClaudeResponse,
+    USER_PROMPT,
     ClaudeVisionOutcome,
     ClaudeVisionService,
-    MalformedClaudeResponse,
     _normalize_result,
 )
 from ai_screenings.claude_token import ClaudeTokenError, issue_claude_token, read_claude_token
@@ -164,6 +165,21 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
         self.assertEqual(call_kwargs['headers']['anthropic-version'], '2023-06-01')
         payload = call_kwargs['json']
         self.assertEqual(payload['model'], 'test-model')
+        self.assertIn(
+            'NOT_DOG_SKIN only when no dog is visible', USER_PROMPT,
+        )
+        self.assertIn('covered by fur', USER_PROMPT)
+        self.assertIn(
+            'NO_VISIBLE_LESIONS only when canine skin is clearly visible',
+            USER_PROMPT,
+        )
+        suitability_description = payload['tools'][0]['input_schema']['properties'][
+            'image_suitability'
+        ]['description']
+        self.assertIn(
+            'NOT_DOG_SKIN only when no dog is visible', suitability_description,
+        )
+        self.assertIn('obscured by fur', suitability_description)
         image_block = payload['messages'][0]['content'][0]
         self.assertEqual(image_block['type'], 'image')
         self.assertEqual(image_block['source']['media_type'], 'image/jpeg')
@@ -279,11 +295,11 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
     def test_non_eligible_gate_statuses_are_normalized(self):
         cases = (
             ('POOR_QUALITY', False, 'UNCLEAR', True, 'too blurry or dark'),
-            ('NOT_DOG_SKIN', True, 'UNCLEAR', True, 'No dog detected'),
+            ('NOT_DOG_SKIN', True, 'UNCLEAR', True, 'No dog is visible'),
             ('SKIN_NOT_VISIBLE', True, 'UNCLEAR', True, 'too far away'),
-            ('NO_VISIBLE_LESIONS', True, 'UNCLEAR', True, 'skin appears healthy'),
+            ('NO_VISIBLE_LESIONS', True, 'UNCLEAR', True, 'No visible skin concerns'),
             ('WOUND_OR_INJURY', True, 'OTHER', False, 'wound or injury'),
-            ('UNCERTAIN', True, 'UNCLEAR', True, 'could not be confidently assessed'),
+            ('UNCERTAIN', True, 'UNCLEAR', True, 'A dog is visible, but its skin cannot be assessed'),
         )
 
         for suitability, adequate, label, unclear, phrase in cases:
@@ -325,7 +341,7 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
         self.assertEqual(
             normalized['condition_assessment']['other_possibilities'], [],
         )
-        self.assertIn('No dog detected', normalized['screening_message'])
+        self.assertIn('No dog is visible', normalized['screening_message'])
 
     def test_suitable_without_visible_skin_is_downgraded(self):
         normalized = _normalize_result(tool_input(skin_area_visible=False))
@@ -340,7 +356,7 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
         self.assertEqual(normalized['image_suitability'], 'NO_VISIBLE_LESIONS')
         self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
         self.assertFalse(normalized['abnormality_visible'])
-        self.assertIn('skin appears healthy', normalized['screening_message'])
+        self.assertIn('No visible skin concerns', normalized['screening_message'])
 
     def test_suitable_with_far_away_subject_is_downgraded(self):
         normalized = _normalize_result(tool_input(subject_scale='FAR_AWAY'))
@@ -479,7 +495,8 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
         )
         self.assertEqual(
             SCREENING_MESSAGES['NOT_DOG_SKIN'],
-            'No dog detected. Please upload a photo of your dog.',
+            'No dog is visible in this photo. Please upload a photo that clearly '
+            'shows your dog.',
         )
         self.assertEqual(
             SCREENING_MESSAGES['SKIN_NOT_VISIBLE'],
@@ -553,6 +570,21 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
             'POOR_QUALITY',
         ):
             self.assertIn(phrase, prompt_text)
+    def test_no_visible_lesions_requires_adequate_skin_visibility(self):
+        with self.assertRaisesRegex(
+            MalformedClaudeResponse,
+            'NO_VISIBLE_LESIONS requires clearly visible skin',
+        ):
+            _normalize_result(tool_input(
+                image_suitability='NO_VISIBLE_LESIONS',
+                screening_eligibility='NOT_ELIGIBLE',
+                image_quality={
+                    'adequate': False,
+                    'observations': ['Fur obscures the skin.'],
+                },
+                comparison_label='UNCLEAR',
+                unclear=True,
+            ))
 
     @override_settings(ANTHROPIC_API_KEY='secret-test-key')
     @patch('ai_screenings.claude_service.requests.post')

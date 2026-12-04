@@ -54,6 +54,11 @@ Registration requires:
 
 On successful registration, the backend creates a User with role=OWNER and an associated OwnerProfile.
 
+The login screen provides **Forgot password?** for owner and veterinarian
+accounts. The backend emails a single-use, one-hour reset link that opens the
+mobile app's password-reset screen. Resetting the password invalidates existing
+sessions; the API response does not reveal whether an email is registered.
+
 The owner may also optionally provide:
 
 - Address
@@ -161,6 +166,17 @@ Capture guidance (real-time, advisory):
 - After 3 consecutive sample failures the loop stops and the banner reports
   "Live guidance unavailable" — the shutter keeps working
 
+The in-app camera shows live, advisory guidance while the owner frames the
+photo. A lightweight on-device heuristic analyzes throttled preview stills
+(downscaled to 96×96 luma) for lighting, sharpness, and centered detail
+coverage, then displays one of: move closer, getting closer, good distance,
+move slightly farther away, hold steady, point at the affected area, or improve
+lighting. This is not a trained detector and it never uploads frames or calls
+the backend. Guidance never blocks the shutter, never marks a photo valid, and
+does not change the single-image validation gate. Temporary guidance captures
+are deleted after each analysis; only the owner's final photo proceeds through
+the existing 512 px preprocessing, Anthropic gate, and TensorFlow.js classifier.
+
 Backend image validation (Anthropic):
 
 - Runs before the on-device classifier, once per added photo
@@ -254,12 +270,13 @@ The wizard runs five steps (the payment step is skipped when the clinic
 charges no fee):
 
 1. Choose a clinic
-2. Choose a veterinarian (every active vet at the clinic; availability is
-   resolved per date later)
+2. Choose a veterinarian (every active vet at the clinic; their profile photo
+   is shown when available; availability is resolved per date later)
 3. Select a schedule (date strip plus the chosen veterinarian's free slots)
 4. Appointment details (summary plus optional reason; owner appointments are
    always `CONSULTATION` — there is no type picker)
-5. Payment (only when the clinic charges a consultation fee)
+5. Down payment (50% of the consultation fee, only when the clinic charges
+   one; the balance is due at the clinic)
 
 If the chosen clinic already has a live appointment (pending, confirmed,
 checked in, or in progress) for the same pet, the wizard shows a confirm
@@ -306,18 +323,25 @@ on the message text:
 | `SCREENING_REQUIRED` | Missing (or invalid) `screening_id` | Send the owner back to the skin scanner — booking only exists downstream of a scan |
 
 The owner also receives an in-app notification (`PAYMENT_COMPLETED`,
-`PAYMENT_EXPIRED`) when a payment settles or lapses.
+`PAYMENT_EXPIRED`, `PAYMENT_REFUNDED`) when a payment settles, lapses, or is
+refunded.
 
 Owners may view upcoming appointments.
 
 The appointment details screen presents the record formally: a status banner
 with a per-status explanation, the schedule (date block, time, clinic,
 veterinarian, type), the patient, the visit reason, the linked skin scan
-(with a shortcut to its full screening log), and the consultation-fee payment
-receipt (amount, method, status, reference). Cancelling optionally captures an
-owner-stated reason, which the record then displays.
+(with a shortcut to its full screening log), and the down payment receipt
+(amount, consultation fee, remaining balance, method, status, reference). When
+a `PAID` payment is refunded, the receipt shows the refund date, reason, and
+`RFD-` reference. Cancelling optionally captures an owner-stated reason, which
+the record then displays.
 
-Owners may cancel appointments.
+Owners may cancel appointments. Cancelling an appointment the clinic had
+rescheduled uses the normal cancellation endpoint; the backend automatically
+refunds every `PAID` payment for the visit (down payment and any balance) in
+the same transaction. The confirmation dialog warns about this before
+submission.
 
 ### Consultation and screening history links
 
@@ -344,6 +368,18 @@ plus a **View consultation record** link into
 is `COMPLETED`, so a consultation the veterinarian is still writing is never
 surfaced.
 
+The consultation record also shows the linked follow-up appointment summary
+when one exists. It links to the appointment once the clinic has scheduled it,
+and to the follow-up consultation record only after the appointment is completed
+and its consultation has been saved.
+
+Pet-profile **See all** actions open the Records list scoped to that pet for
+consultations, medications, and vaccinations. Screening history applies the
+same pet filter. The Records screen remains cross-pet when opened without a
+`petId`. The public QR profile includes vaccine names, dates given, next due
+dates, and record source, but not vaccine batch, dosage, route, or notes; anyone
+with the QR link can view those listed fields.
+
 ---
 
 ## Payments (Receipts)
@@ -351,8 +387,8 @@ surfaced.
 `GET /api/owner/payments/` lists the owner's own payments with the same
 envelope as the staff list: `{ total, page, page_size, total_pages, results }`.
 
-Filters: `status`, `method`, `reference`, `appointment`, `date_from`,
-`date_to`, `page`, `page_size`.
+Filters: `status` (including `REFUNDED`), `method`, `reference`, `appointment`,
+`date_from`, `date_to`, `page`, `page_size`.
 
 `?status=PENDING` is how an abandoned checkout is found again and resumed.
 `?appointment=` also matches pending follow-up attempts tracked in
@@ -363,7 +399,10 @@ Screen: `app/(owner)/payments/` — reached from the Appointments header
 (receipt icon) or from a `PAYMENT_*` notification; it is registered as a hidden
 tab (`href: null`).
 
-Refunds and cancellations of settled payments are out of scope until phase 3.
+Refunded receipts remain in the list with a `REFUNDED` badge and show the
+refund date, reason, and reference. Refunds are ledger-only and are created
+automatically when an owner cancels a rescheduled appointment or a receptionist
+cancels a paid appointment; there is no staff- or owner-initiated refund button.
 
 ---
 

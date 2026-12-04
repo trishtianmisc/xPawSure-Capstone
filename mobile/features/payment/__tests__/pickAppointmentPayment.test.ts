@@ -14,6 +14,10 @@ function payment(overrides: Partial<Payment> = {}): Payment {
     appointment_id: 'apt-1',
     pet_name: 'Rex',
     amount: 350,
+    kind: 'FULL',
+    fee_total: 350,
+    down_payment: 350,
+    balance_due: 0,
     currency: 'PHP',
     method: 'GCASH',
     status: 'PENDING',
@@ -22,6 +26,9 @@ function payment(overrides: Partial<Payment> = {}): Payment {
     expires_at: null,
     paid_at: null,
     failure_reason: null,
+    refunded_at: null,
+    refund_reason: null,
+    refund_reference: null,
     created_at: '2026-11-01T08:00:00Z',
     updated_at: '2026-11-01T08:00:00Z',
     ...overrides,
@@ -39,7 +46,17 @@ describe('pickAppointmentPayment', () => {
     assert.equal(picked?.pay_id, 'pay-3')
   })
 
-  it('falls back to the first PENDING checkout when nothing is paid', () => {
+  it('prefers a refunded fee over a newer pending retry', () => {
+    const refunded = payment({ pay_id: 'pay-1', status: 'REFUNDED' })
+    const picked = pickAppointmentPayment([
+      refunded,
+      payment({ pay_id: 'pay-2', status: 'PENDING' }),
+      payment({ pay_id: 'pay-3', status: 'EXPIRED' }),
+    ])
+    assert.equal(picked?.pay_id, 'pay-1')
+  })
+
+  it('falls back to the first PENDING checkout when nothing is paid or refunded', () => {
     const picked = pickAppointmentPayment([
       payment({ pay_id: 'pay-1', status: 'EXPIRED' }),
       payment({ pay_id: 'pay-2', status: 'PENDING' }),
@@ -48,12 +65,47 @@ describe('pickAppointmentPayment', () => {
     assert.equal(picked?.pay_id, 'pay-2')
   })
 
-  it('returns the first record when none are paid or pending', () => {
+  it('returns the first record when none are paid, refunded, or pending', () => {
     const picked = pickAppointmentPayment([
       payment({ pay_id: 'pay-1', status: 'FAILED' }),
-      payment({ pay_id: 'pay-2', status: 'REFUNDED' }),
+      payment({ pay_id: 'pay-2', status: 'VOID' }),
     ])
     assert.equal(picked?.pay_id, 'pay-1')
+  })
+
+  it('ignores the BALANCE row collected at check-in', () => {
+    const down = payment({
+      pay_id: 'pay-down',
+      status: 'PAID',
+      kind: 'DOWN_PAYMENT',
+      amount: 140,
+      fee_total: 350,
+      down_payment: 140,
+      balance_due: 210,
+    })
+    const balance = payment({
+      pay_id: 'pay-balance',
+      status: 'PAID',
+      kind: 'BALANCE',
+      amount: 210,
+      fee_total: 350,
+      down_payment: 140,
+      balance_due: 0,
+    })
+
+    const picked = pickAppointmentPayment([balance, down])
+
+    assert.equal(picked?.pay_id, 'pay-down')
+  })
+
+  it('returns null when only a BALANCE row exists', () => {
+    const balance = payment({
+      pay_id: 'pay-balance',
+      status: 'PAID',
+      kind: 'BALANCE',
+    })
+
+    assert.equal(pickAppointmentPayment([balance]), null)
   })
 
   it('returns null for an empty list', () => {

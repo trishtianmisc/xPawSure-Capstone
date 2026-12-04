@@ -1,7 +1,7 @@
 import logging
 import secrets
 from datetime import datetime, time, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -19,6 +19,7 @@ from payments.models import (
     Payment,
     PaymentEvent,
     PaymentEventType,
+    PaymentKind,
     PaymentMethod,
     PaymentProvider,
     PaymentStatus,
@@ -58,6 +59,10 @@ class PaymentError(Exception):
 
 class PaymentService:
 
+    # Owners pay a 50% down payment online; the balance is collected at the
+    # clinic when the receptionist checks the patient in.
+    DOWN_PAYMENT_RATE = Decimal('0.50')
+
     # Cash is only recorded by clinic staff at the counter; owners pay online.
     STAFF_METHODS = (PaymentMethod.GCASH, PaymentMethod.CARD, PaymentMethod.CASH)
     OWNER_METHODS = (PaymentMethod.GCASH, PaymentMethod.CARD)
@@ -82,6 +87,69 @@ class PaymentService:
         if settings_obj is None:
             return Decimal('0.00')
         return settings_obj.cls_consultation_fee or Decimal('0.00')
+
+    @classmethod
+    def down_payment_amount(cls, fee) -> Decimal:
+        """50% of the fee, rounded to centavos (₱500 → ₱250)."""
+        return (
+            (Decimal(fee or 0) * cls.DOWN_PAYMENT_RATE)
+            .quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        )
+
+    @classmethod
+    def split_fee(cls, fee):
+        """Return ``(fee_total, down_payment, balance_due)`` for a fee."""
+        total = Decimal(fee or 0).quantize(Decimal('0.01'))
+        down = cls.down_payment_amount(total)
+        return total, down, total - down
+
+    @classmethod
+    def balance_summary(cls, appointment) -> dict:
+        """Payment position for an appointment, shared by check-in and reads.
+
+        The linked payment is either a FULL counter payment or the owner's
+        DOWN_PAYMENT. The remaining balance is only collectible at check-in;
+        the receptionist records it as a separate BALANCE payment (kept in
+        metadata because APT_ID is one-to-one).
+        """
+        fee = cls.get_fee(appointment.cln_id_id)
+        base = (
+            Payment.objects
+            .filter(apt_id_id=appointment.apt_id)
+            .order_by('-pay_created_at')
+            .first()
+        )
+        balance_payment = (
+            Payment.objects
+            .filter(
+                pay_kind=PaymentKind.BALANCE,
+                pay_metadata__appointment_id=str(appointment.apt_id),
+            )
+            .order_by('-pay_created_at')
+            .first()
+        )
+        balance_paid = (
+            balance_payment is not None
+            and balance_payment.pay_status == PaymentStatus.PAID
+        )
+
+        base_paid = base is not None and base.pay_status == PaymentStatus.PAID
+        if not base_paid:
+            down = Decimal('0.00')
+            balance = fee
+        elif base.pay_kind == PaymentKind.FULL:
+            down = base.pay_amount
+            balance = Decimal('0.00')
+        else:
+            down = base.pay_amount
+            balance = max(fee - down, Decimal('0.00'))
+
+        return {
+            'fee_total': fee,
+            'down_payment': down,
+            'balance_due': Decimal('0.00') if balance_paid else balance,
+            'balance_paid': balance_paid,
+        }
 
     @staticmethod
     def list_payments(
@@ -259,12 +327,17 @@ class PaymentService:
         ip_address=None,
     ) -> Payment:
         """Create (and charge, for cash) the payment that gates a booking."""
-        fee = cls.get_fee(clinic.cln_id)
-        if fee <= 0:
+        fee_total, down_payment, balance_due = cls.split_fee(
+            cls.get_fee(clinic.cln_id),
+        )
+        if fee_total <= 0:
             raise PaymentError(
                 'This clinic does not require payment before booking.',
                 code='PAYMENT_NOT_REQUIRED',
             )
+
+        amount = down_payment if is_owner else fee_total
+        kind = PaymentKind.DOWN_PAYMENT if is_owner else PaymentKind.FULL
 
         allowed = cls.OWNER_METHODS if is_owner else cls.STAFF_METHODS
         if method not in allowed:
@@ -319,7 +392,8 @@ class PaymentService:
             pay_reference=cls._new_reference(),
             cln_id=clinic,
             own_id=owner,
-            pay_amount=fee,
+            pay_amount=amount,
+            pay_kind=kind,
             pay_currency=settings.PAYMENT_CURRENCY,
             pay_method=method,
             pay_status=PaymentStatus.PAID if is_cash else PaymentStatus.PENDING,
@@ -338,6 +412,9 @@ class PaymentService:
                 'apt_type': apt_type,
                 'reason': reason[:500],
                 'booking_channel': 'owner' if is_owner else 'reception',
+                'fee_total': str(fee_total),
+                'down_payment': str(amount),
+                'balance_due': str(balance_due if is_owner else Decimal('0.00')),
             },
         )
 
@@ -346,7 +423,7 @@ class PaymentService:
 
         cls._record_event(
             payment, PaymentEventType.CREATED,
-            {'method': method, 'amount': str(fee), 'provider': payment.pay_provider},
+            {'method': method, 'amount': str(amount), 'provider': payment.pay_provider},
         )
         if is_cash and cls._record_event(
             payment, PaymentEventType.PAID, {'channel': 'counter'},
@@ -359,11 +436,11 @@ class PaymentService:
             user_id=actor_user_id,
             description=(
                 f'Payment {payment.pay_reference} created for '
-                f'{fee} {settings.PAYMENT_CURRENCY} ({method})'
+                f'{amount} {settings.PAYMENT_CURRENCY} ({method})'
             ),
             new_values={
                 'pay_reference': payment.pay_reference,
-                'pay_amount': str(fee),
+                'pay_amount': str(amount),
                 'pay_method': method,
                 'pay_status': payment.pay_status,
             },
@@ -458,8 +535,10 @@ class PaymentService:
                 status_code=403,
             )
 
-        fee = cls.get_fee(appointment.cln_id_id)
-        if fee <= 0:
+        fee_total, down_payment, balance_due = cls.split_fee(
+            cls.get_fee(appointment.cln_id_id),
+        )
+        if fee_total <= 0:
             raise PaymentError(
                 'This clinic does not require payment for this follow-up.',
                 code='PAYMENT_NOT_REQUIRED',
@@ -495,12 +574,21 @@ class PaymentService:
                 provider = cls._resolve_provider()
                 existing.pay_method = method
                 existing.pay_provider = provider.name
+                existing.pay_amount = down_payment
+                existing.pay_kind = PaymentKind.DOWN_PAYMENT
+                existing.pay_metadata = {
+                    **(existing.pay_metadata or {}),
+                    'fee_total': str(fee_total),
+                    'down_payment': str(down_payment),
+                    'balance_due': str(balance_due),
+                }
                 existing.pay_expires_at = (
                     timezone.now()
                     + timedelta(minutes=settings.PAYMENT_CHECKOUT_TTL_MINUTES)
                 )
                 existing.save(update_fields=[
-                    'pay_method', 'pay_provider', 'pay_expires_at', 'pay_updated_at',
+                    'pay_method', 'pay_provider', 'pay_amount', 'pay_kind',
+                    'pay_metadata', 'pay_expires_at', 'pay_updated_at',
                 ])
                 cls._create_provider_session(existing, provider)
                 return existing
@@ -510,7 +598,8 @@ class PaymentService:
             pay_reference=cls._new_reference(),
             cln_id=appointment.cln_id,
             own_id=owner,
-            pay_amount=fee,
+            pay_amount=down_payment,
+            pay_kind=PaymentKind.DOWN_PAYMENT,
             pay_currency=settings.PAYMENT_CURRENCY,
             pay_method=method,
             pay_status=PaymentStatus.PENDING,
@@ -526,6 +615,9 @@ class PaymentService:
                 'apt_type': appointment.apt_type,
                 'scheduled_at': appointment.apt_scheduled_at.isoformat(),
                 'booking_channel': 'owner_follow_up',
+                'fee_total': str(fee_total),
+                'down_payment': str(down_payment),
+                'balance_due': str(balance_due),
             },
         )
 
@@ -535,7 +627,7 @@ class PaymentService:
             PaymentEventType.CREATED,
             {
                 'method': method,
-                'amount': str(fee),
+                'amount': str(down_payment),
                 'provider': payment.pay_provider,
                 'appointment_id': str(appointment.apt_id),
             },
@@ -546,11 +638,11 @@ class PaymentService:
             user_id=actor_user_id,
             description=(
                 f'Follow-up payment {payment.pay_reference} created for '
-                f'{fee} {settings.PAYMENT_CURRENCY} ({method})'
+                f'{down_payment} {settings.PAYMENT_CURRENCY} ({method})'
             ),
             new_values={
                 'pay_reference': payment.pay_reference,
-                'pay_amount': str(fee),
+                'pay_amount': str(down_payment),
                 'pay_method': method,
                 'pay_status': payment.pay_status,
                 'appointment_id': str(appointment.apt_id),
@@ -645,11 +737,16 @@ class PaymentService:
                 amount=payment.pay_amount,
             )
 
-        if payment.pay_amount < fee:
+        required_amount = (
+            cls.down_payment_amount(fee)
+            if payment.pay_kind == PaymentKind.DOWN_PAYMENT
+            else fee
+        )
+        if payment.pay_amount < required_amount:
             raise PaymentError(
                 'This payment is below the clinic\u2019s current consultation fee.',
                 code='PAYMENT_INVALID',
-                amount=fee,
+                amount=required_amount,
             )
 
         return payment
@@ -689,6 +786,122 @@ class PaymentService:
                 f'{appointment.apt_id}'
             ),
             new_values={'apt_id': str(appointment.apt_id)},
+            ip_address=ip_address,
+        )
+        return payment
+
+    # ------------------------------------------------------------------
+    # Remaining balance (collected at check-in)
+    # ------------------------------------------------------------------
+    @classmethod
+    @transaction.atomic
+    def record_balance(
+        cls, *, appointment, method, actor_user_id=None, ip_address=None,
+    ):
+        """Record the 50% balance a receptionist collects at check-in.
+
+        The money is already in hand, so the row is PAID immediately. It stays
+        unlinked from ``APT_ID`` (one-to-one) and is associated with the
+        appointment through metadata instead. Idempotent: a settled balance is
+        returned rather than charged twice.
+        """
+        from appointments.models import Appointment
+
+        if method not in cls.STAFF_METHODS:
+            raise PaymentError(
+                'This payment method is not available for the balance.',
+                code='METHOD_NOT_ALLOWED',
+            )
+
+        appointment = (
+            Appointment.objects
+            .select_for_update()
+            .select_related('pet_id', 'cln_id')
+            .get(pk=appointment.pk)
+        )
+
+        summary = cls.balance_summary(appointment)
+        existing = (
+            Payment.objects
+            .select_for_update()
+            .filter(
+                pay_kind=PaymentKind.BALANCE,
+                pay_metadata__appointment_id=str(appointment.apt_id),
+            )
+            .order_by('-pay_created_at')
+            .first()
+        )
+        if existing is not None and existing.pay_status == PaymentStatus.PAID:
+            return existing
+        if summary['balance_due'] <= 0:
+            return None
+
+        paid_at = timezone.now()
+        payment = Payment.objects.create(
+            pay_reference=cls._new_reference(),
+            cln_id=appointment.cln_id,
+            own_id=appointment.pet_id.own_id,
+            pay_amount=summary['balance_due'],
+            pay_kind=PaymentKind.BALANCE,
+            pay_currency=settings.PAYMENT_CURRENCY,
+            pay_method=method,
+            pay_status=PaymentStatus.PAID,
+            pay_provider=PaymentProvider.CASH,
+            pay_paid_at=paid_at,
+            pay_metadata={
+                'appointment_id': str(appointment.apt_id),
+                'pet_id': str(appointment.pet_id_id),
+                'pet_name': appointment.pet_id.pet_name,
+                'apt_type': appointment.apt_type,
+                'scheduled_at': appointment.apt_scheduled_at.isoformat(),
+                'booking_channel': 'counter_balance',
+                'fee_total': str(summary['fee_total']),
+                'down_payment': str(summary['down_payment']),
+                'balance_due': str(summary['balance_due']),
+            },
+        )
+
+        cls._record_event(
+            payment,
+            PaymentEventType.CREATED,
+            {
+                'method': method,
+                'amount': str(payment.pay_amount),
+                'provider': payment.pay_provider,
+                'appointment_id': str(appointment.apt_id),
+            },
+        )
+        if cls._record_event(
+            payment,
+            PaymentEventType.PAID,
+            {'channel': 'counter_balance'},
+        ):
+            cls._notify_owner(payment, PaymentEventType.PAID)
+        cls._audit(
+            action=AuditAction.PAYMENT_CREATED,
+            payment=payment,
+            user_id=actor_user_id,
+            description=(
+                f'Balance payment {payment.pay_reference} recorded for '
+                f'{payment.pay_amount} {settings.PAYMENT_CURRENCY} ({method})'
+            ),
+            new_values={
+                'pay_reference': payment.pay_reference,
+                'pay_amount': str(payment.pay_amount),
+                'pay_method': method,
+                'pay_status': payment.pay_status,
+                'appointment_id': str(appointment.apt_id),
+            },
+            ip_address=ip_address,
+        )
+        cls._audit(
+            action=AuditAction.PAYMENT_COMPLETED,
+            payment=payment,
+            user_id=actor_user_id,
+            description=(
+                f'Balance payment {payment.pay_reference} collected at check-in'
+            ),
+            new_values={'pay_status': payment.pay_status},
             ip_address=ip_address,
         )
         return payment
@@ -778,16 +991,111 @@ class PaymentService:
         return payment
 
     # ------------------------------------------------------------------
-    # Cancellation and provider callbacks
+    # Refunds, cancellation, and provider callbacks
     # ------------------------------------------------------------------
+    @classmethod
+    @transaction.atomic
+    def refund_for_cancelled_appointment(
+        cls, *, appointment, actor_user_id, reason=None, ip_address=None,
+    ):
+        """Refund every paid fee for a cancelled appointment.
+
+        A visit can hold the owner's linked down/full payment plus a balance
+        collected at check-in. Only PAID rows are touched, so retries and
+        double cancellations are harmless.
+        """
+        payments = list(
+            Payment.objects
+            .filter(
+                Q(apt_id=appointment)
+                | Q(pay_metadata__appointment_id=str(appointment.apt_id)),
+                pay_status=PaymentStatus.PAID,
+            )
+            .order_by('pay_created_at')
+        )
+        refunded = []
+        for payment in payments:
+            refunded.append(cls.refund(
+                payment=payment,
+                actor_user_id=actor_user_id,
+                reason=reason or 'Owner cancelled a rescheduled appointment.',
+                ip_address=ip_address,
+            ))
+        return refunded
+
+    @classmethod
+    @transaction.atomic
+    def refund(cls, *, payment, actor_user_id, reason='', ip_address=None) -> Payment:
+        """Record a full refund and remove the amount from revenue.
+
+        This is a ledger operation: no provider refund API is called. The
+        payment stays linked to the appointment so the owner and clinic can
+        see the original receipt and the refund reference.
+        """
+        payment = (
+            Payment.objects
+            .select_for_update()
+            .select_related('own_id', 'cln_id')
+            .get(pk=payment.pk)
+        )
+
+        if payment.pay_status == PaymentStatus.REFUNDED:
+            return payment
+        if payment.pay_status != PaymentStatus.PAID:
+            raise PaymentError(
+                'Only paid payments can be refunded.',
+                code='PAYMENT_NOT_REFUNDABLE',
+                status_code=409,
+            )
+
+        refunded_at = timezone.now()
+        refund_reference = cls._new_refund_reference()
+        payment.pay_status = PaymentStatus.REFUNDED
+        payment.pay_refunded_at = refunded_at
+        payment.pay_refund_reason = (
+            reason or 'Owner cancelled a rescheduled appointment.'
+        )
+        payment.pay_refund_reference = refund_reference
+        payment.save(update_fields=[
+            'pay_status', 'pay_refunded_at', 'pay_refund_reason',
+            'pay_refund_reference', 'pay_updated_at',
+        ])
+
+        if cls._record_event(
+            payment,
+            PaymentEventType.REFUNDED,
+            {
+                'refund_reference': refund_reference,
+                'reason': payment.pay_refund_reason,
+            },
+        ):
+            cls._notify_owner(payment, PaymentEventType.REFUNDED)
+        cls._audit(
+            action=AuditAction.PAYMENT_REFUNDED,
+            payment=payment,
+            user_id=actor_user_id,
+            description=(
+                f'Payment {payment.pay_reference} refunded '
+                f'({refund_reference})'
+            ),
+            old_values={'pay_status': PaymentStatus.PAID},
+            new_values={
+                'pay_status': PaymentStatus.REFUNDED,
+                'pay_refunded_at': str(refunded_at),
+                'pay_refund_reference': refund_reference,
+            },
+            ip_address=ip_address,
+        )
+        return payment
+
     @classmethod
     @transaction.atomic
     def cancel(cls, *, payment, actor_user_id, ip_address=None) -> Payment:
         payment = Payment.objects.select_for_update().get(pk=payment.pk)
 
         if payment.pay_status != PaymentStatus.PENDING:
-            # Settled money needs a refund, which phase 3 handles with the
-            # provider; a void here would silently lose the record.
+            # Settled money needs a refund; a void here would silently lose
+            # the original receipt.
             raise PaymentError(
                 'Only unpaid checkouts can be cancelled.',
                 code='PAYMENT_PROCESSED',
@@ -923,6 +1231,21 @@ class PaymentService:
         )
 
     @staticmethod
+    def _new_refund_reference() -> str:
+        stamp = timezone.localdate().strftime('%Y%m%d')
+        for _ in range(6):
+            candidate = f'RFD-{stamp}-{secrets.token_hex(3).upper()}'
+            if not Payment.objects.filter(
+                pay_refund_reference=candidate,
+            ).exists():
+                return candidate
+        raise PaymentError(
+            'Could not allocate a refund reference. Please try again.',
+            code='PAYMENT_ERROR',
+            status_code=503,
+        )
+
+    @staticmethod
     def _resolve_provider():
         try:
             return get_provider()
@@ -1004,6 +1327,7 @@ class PaymentService:
         notification_types = {
             PaymentEventType.PAID: 'PAYMENT_COMPLETED',
             PaymentEventType.EXPIRED: 'PAYMENT_EXPIRED',
+            PaymentEventType.REFUNDED: 'PAYMENT_REFUNDED',
         }
         ntf_type = notification_types.get(event_type)
         if ntf_type is None:
@@ -1017,6 +1341,14 @@ class PaymentService:
                 f'We received {payment.pay_amount} {payment.pay_currency} for your '
                 f'{visit_label} at {payment.cln_id.cln_name}. '
                 f'Receipt {payment.pay_reference}.'
+            )
+        elif event_type == PaymentEventType.REFUNDED:
+            title = 'Refund recorded'
+            refund_ref = payment.pay_refund_reference or '—'
+            message = (
+                f'A refund of {payment.pay_amount} {payment.pay_currency} was '
+                f'recorded for your cancelled {visit_label} at '
+                f'{payment.cln_id.cln_name}. Refund {refund_ref}.'
             )
         else:
             title = 'Payment checkout expired'

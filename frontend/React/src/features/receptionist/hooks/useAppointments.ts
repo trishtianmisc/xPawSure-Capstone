@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useToast } from '../../../components/ui/ToastContext'
 import { apiErrorMessage } from '../../../utils/error'
+import type { PaymentMethod } from '../../payments/types/payment.types'
 import {
   listAppointments,
   getAppointmentDetail,
@@ -77,15 +78,27 @@ export function useUpdateAppointmentStatus() {
       aptId,
       status,
       cancellationReason,
+      balanceConfirmed,
+      balanceMethod,
     }: {
       aptId: string
       status: string
       cancellationReason?: string
-    }) => updateAppointmentStatus(aptId, status, cancellationReason),
+      balanceConfirmed?: boolean
+      balanceMethod?: PaymentMethod
+    }) =>
+      updateAppointmentStatus(
+        aptId,
+        status,
+        cancellationReason,
+        balanceConfirmed,
+        balanceMethod,
+      ),
     onSuccess: (_data, vars) => {
       queryClient.invalidateQueries({ queryKey: ['receptionist', 'appointments'] })
       queryClient.invalidateQueries({ queryKey: ['receptionist', 'appointment', vars.aptId] })
       queryClient.invalidateQueries({ queryKey: ['receptionist', 'dashboard'] })
+      queryClient.invalidateQueries({ queryKey: ['payments'] })
       showToast(STATUS_TOAST[vars.status] ?? 'Appointment updated')
     },
     onError: (error) => {

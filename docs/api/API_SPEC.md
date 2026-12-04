@@ -137,6 +137,50 @@ Response (200):
 
 ---
 
+## POST /api/auth/password-reset/
+
+Public. Requests a password reset email for eligible mobile accounts (`OWNER`
+or `VETERINARIAN`). The response is the same whether or not the email belongs
+to an eligible account, to avoid exposing account existence. The endpoint is
+rate limited.
+
+Request:
+
+{
+  "email": "string"
+}
+
+Response (200):
+
+{
+  "detail": "If an account with that email exists, we sent a password reset link."
+}
+
+The email link expires after one hour and can be used once. Email delivery
+failure does not reveal whether the account exists.
+
+---
+
+## POST /api/auth/password-reset/confirm/
+
+Public. Exchanges a valid email reset token for a new password and invalidates
+all existing sessions for that user.
+
+Request:
+
+{
+  "token": "string",
+  "new_password": "string (at least 8 characters; password validators apply)"
+}
+
+Responses:
+
+- 200: password reset successfully
+- 400: invalid, expired, or already-used link; or invalid password
+- 429: request rate limit exceeded
+
+---
+
 ## GET /api/auth/profile/
 
 Requires authentication.
@@ -391,19 +435,29 @@ Response (200):
   "color": "string | null",
   "profile_picture": "url | null",
   "owner_contact_number": "string | null",
+  "vaccinations": [
+    {
+      "name": "string",
+      "date_given": "YYYY-MM-DD",
+      "next_due": "YYYY-MM-DD | null",
+      "status": "OVERDUE | DUE_SOON | CURRENT | NO_DUE_DATE | null",
+      "is_latest_in_series": "boolean",
+      "source": "VET | OWNER"
+    }
+  ],
   "vaccination_statuses": ["OVERDUE", "CURRENT"]
 }
 
 `owner_contact_number` is shown only when the owner has opted in and has a
 non-empty phone number; otherwise it is `null`.
 
-The public QR profile exposes status values only; it never exposes vaccination
-names, administration dates, or due dates. Statuses are sorted by urgency:
-`OVERDUE`, `DUE_SOON`, `CURRENT`, `NO_DUE_DATE` (`DUE_SOON` = due within 30 days).
-Each array item is one of `OVERDUE`, `DUE_SOON`, `CURRENT`, or `NO_DUE_DATE`.
-Statuses are computed from only the latest dose in each vaccine series, so a
-newly recorded dose clears the prior dose's overdue status while preserving the
-old dose in vaccination history.
+The public QR profile exposes the full vaccination list with vaccine name,
+administration date, next due date, and whether each record was reported by the
+owner or entered by a veterinarian. It does not expose brand, batch, dose,
+route, or notes. Per-record `status` is set only on the latest dose in a series;
+older doses have `status: null`. The summary `vaccination_statuses` contains one
+status per latest series, sorted by urgency: `OVERDUE`, `DUE_SOON`, `CURRENT`,
+`NO_DUE_DATE` (`DUE_SOON` = due within 30 days).
 
 ---
 
@@ -491,6 +545,60 @@ prescriptions, or screenings keys, and no clinical values inside the appointment
 rows. Any client needing those fields must use the vet or clinic-admin endpoints.
 
 Read-only: the endpoint never mutates records (medical history is immutable).
+
+Each `vaccinations[]` item also carries two reminder fields computed on the
+server (the frontend never recomputes the windows):
+
+- `due_status`: `DUE_SOON` (due today through today + 14 days), `OVERDUE`
+  (up to 90 days past due), or `null` — always `null` when the row is not the
+  latest dose of its series or has no next due date. Stages use the
+  clinic-local (Asia/Manila) calendar day.
+- `owner_reminded`: `true` when a clinic-sent `Clinic reminder`
+  `VACCINATION_REMINDER` notification already exists for this record's current
+  stage. The automatic owner scan never sets this flag.
+
+## POST /api/receptionist/vaccinations/{id}/remind/
+
+Requires authentication. Receptionist only (vet, owner, and clinic admin get
+`403`).
+
+Pushes the in-app vaccination reminder to the pet's owner from the Patient
+record page. The vaccination's pet must be a patient of the receptionist's
+clinic (`404` otherwise, including unknown ids). Allowed only when the
+server-computed stage is `DUE_SOON` or `OVERDUE` — records beyond the 90-day
+lookback, more than 14 days away, or that are not the latest dose of their
+series return `400`.
+
+Creates a clinic-sent `VACCINATION_REMINDER` notification
+(`ntf_reference_table = "VACCINATION"`, `ntf_reference_id` = vaccination id,
+title `Clinic reminder`, message
+`"{clinic} reminds you: {pet}'s {vaccine} is due on {YYYY-MM-DD}. Please book an appointment."`).
+This is distinct from the automatic owner-scan notification (title
+`Vaccination Due Soon` / `Vaccination Overdue`): both may exist for the same
+vaccination and stage, and only the clinic-sent one counts for
+`owner_reminded` and `already_sent`.
+
+Dedup is per (vaccination, stage) among clinic-sent reminders only. The stage
+of an existing clinic reminder is derived from its `ntf_created_at`
+(clinic-local calendar day) together with the record's next due date, so one
+clinic reminder is sent per stage. Edge case: editing a record's next due date
+after a reminder was sent changes the stage derived for that old reminder,
+because it is recomputed from the new due date.
+
+The same text is emailed to the owner through the mail helper after the
+notification transaction commits (`transaction.on_commit`). Email failures are
+logged and never fail the request. Limitation: a failed email is not retried —
+the in-app notification already exists, so the stage is deduplicated.
+
+Response (200):
+
+```json
+{ "already_sent": false, "email_sent": true }
+```
+
+`already_sent: true` when a clinic reminder for this stage already exists —
+nothing is created and no email is sent. `email_sent` is present on the send
+path only. Errors: `400` not due, `403` wrong role, `404` not found.
 
 ---
 
@@ -874,11 +982,41 @@ timestamp. The vet history endpoint also adds the source appointment's
 
 The detail response also includes `payment_provider_ref`, the linked payment's
 provider reference (`null` when no payment is linked or the provider did not
-return one).
+return one), and a read-only `payment` summary (`null` when no payment is
+linked):
+
+{
+  "status": "PENDING | PAID | FAILED | EXPIRED | REFUNDED | VOID",
+  "amount": 250.0,
+  "kind": "FULL | DOWN_PAYMENT | BALANCE",
+  "fee_total": 500.0,
+  "down_payment": 250.0,
+  "balance_due": 0.0,
+  "balance_paid": true,
+  "currency": "PHP",
+  "method": "GCASH | CARD | CASH",
+  "reference_no": "XPS-20261026-A1B2C3",
+  "provider_ref": "string | null",
+  "paid_at": "timestamp | null",
+  "refunded_at": "timestamp | null",
+  "refund_reason": "string | null",
+  "refund_reference": "RFD-YYYYMMDD-XXXXXX | null"
+}
+
+`kind` is `FULL` for the staff/counter payment, `DOWN_PAYMENT` for the
+owner's 50% checkout, and `BALANCE` for the remaining 50% recorded at
+check-in. `fee_total`, `down_payment`, and `balance_due` describe the whole
+visit; `balance_paid` is true once a `PAID` balance row exists. `amount` is
+the amount of this particular row.
+
+The `payment` summary is included for receptionist, veterinarian, owner, and
+clinic-admin appointment details. Web/mobile receipts also read the same refund
+fields from the payment endpoints.
 
 Clinic Admin receives a narrower, read-only summary for oversight: no
-consultation, prescription, or other clinical records, and no owner contact
-details. Beyond the shared appointment fields it adds:
+consultation, prescription, or other clinical records. It carries the owner's
+contact details and both profile images (`pet_profile_image` and
+`owner_profile_image`). Beyond the shared appointment fields it adds:
 
 - `created_by_role`: `RECEPTIONIST` or `OWNER` (null for legacy rows with no
   recorded creator).
@@ -952,9 +1090,11 @@ Request:
   "method": "GCASH | CARD"
 }
 
-The amount always comes from the clinic's consultation fee. A pending attempt
-is reused, so tapping Pay twice does not create duplicate payments. A failed,
-expired, or void attempt stays as history and a new attempt is created.
+The amount is always 50% of the clinic's consultation fee
+(`kind = DOWN_PAYMENT`); the balance is collected at check-in. A pending
+attempt is reused, so tapping Pay twice does not create duplicate payments. A
+failed, expired, or void attempt stays as history and a new attempt is
+created.
 
 `appointment_id` remains `null` on the payment until it is `PAID`; the intended
 appointment is tracked in `pay_metadata.appointment_id`. On successful payment
@@ -998,6 +1138,25 @@ change status directly: a veterinarian `PATCH` returns `403`. Veterinarians
 submit reschedule or cancellation requests through the endpoints in section
 5A instead.
 
+Request body:
+
+{
+  "status": "CONFIRMED | CHECKED_IN | COMPLETED | CANCELLED | NO_SHOW",
+  "cancellation_reason": "string (optional)",
+  "balance_confirmed": true,
+  "balance_method": "CASH | GCASH | CARD"
+}
+
+`balance_confirmed` and `balance_method` are required only when checking in
+an appointment whose `balance_due` is greater than `0` (an owner
+`DOWN_PAYMENT` or no payment yet). The receptionist confirms the patient paid
+the remaining balance at the counter and selects how. The backend records a
+`PAID` `BALANCE` payment in the same transaction as the status change. Missing
+confirmation returns `400 "Confirm the remaining balance was paid before
+checking in."`; a missing method returns `400 "Choose how the remaining
+balance was paid."`; an unsupported method returns `400 "This payment method
+is not available for the balance."`.
+
 Time-based rules (clinic timezone "now"):
 
 - Confirming a `PENDING` appointment whose scheduled time has passed returns `400`:
@@ -1016,6 +1175,14 @@ Time-based rules (clinic timezone "now"):
 - Invalid status transitions still return `400` as before.
 - `REVIEW` and `CONFIRMATION` may only transition to `CANCELLED` through this
   endpoint. Scheduling a `REVIEW` follow-up uses the dedicated confirm endpoint.
+- Cancelling an appointment refunds every `PAID` payment for the visit
+  automatically in full, regardless of reschedule. This includes the owner's
+  down/full payment and any balance recorded at check-in. The response
+  `payment` summary becomes `REFUNDED`; each refund is stamped with
+  `refund_reason = "Receptionist cancelled the appointment."`, a unique
+  `RFD-YYYYMMDD-XXXXXX` reference, a `REFUNDED` payment event,
+  `PAYMENT_REFUNDED` audit row, and `PAYMENT_REFUNDED` owner notification. This
+  is ledger-only and idempotent.
 - Marking an appointment `COMPLETED` creates its consultation's linked
   `FOLLOW_UP` appointment in `REVIEW` status when follow-up was requested.
   Cancelling the source appointment before completion creates no follow-up.
@@ -1114,6 +1281,45 @@ Responses:
 
 If the owner ignores the notification, the appointment stays scheduled at the
 new time; there is no automatic cancellation or hold.
+
+---
+
+## POST /api/owner/appointments/{id}/cancel/
+
+Requires authentication. Owner only; the appointment must belong to one of the
+caller's pets and be `PENDING` or `CONFIRMED`.
+
+Request body (optional):
+
+{
+  "reason": "string"
+}
+
+The appointment becomes `CANCELLED`, the slot is freed, and an
+`APPOINTMENT_CANCELLED` notification is sent. If the appointment was rescheduled
+by the clinic (`APT_RESCHEDULED_AT` is set), every `PAID` payment for the visit
+(the owner's down/full payment and any balance recorded at check-in) is
+atomically refunded in full:
+
+- `status` becomes `REFUNDED`
+- `refunded_at` is stamped
+- `refund_reason` is `Owner cancelled a rescheduled appointment.`
+- `refund_reference` is a unique `RFD-YYYYMMDD-XXXXXX`
+- a `REFUNDED` payment event, `PAYMENT_REFUNDED` audit row, and
+  `PAYMENT_REFUNDED` owner notification are written
+
+Refund is ledger-only (no provider refund API). Repeating the cancellation
+cannot refund twice. Owner cancellations without a prior reschedule and
+appointments with no `PAID` payment do not refund. Receptionist cancellations
+use the automatic refund on `PATCH /api/appointments/{id}/` above and refund
+every `PAID` payment for the visit regardless of reschedule.
+
+Responses:
+
+- 200: updated owner appointment detail, including the `payment` summary
+- 400: no owner profile, or the appointment is no longer cancellable
+- 403: caller is not an owner
+- 404: unknown appointment, or it belongs to another owner
 
 ---
 
@@ -1300,7 +1506,11 @@ Payment object:
   "owner_name": "Olivia Owner",
   "appointment_id": null,
   "pet_name": "Rex",
-  "amount": 500.0,
+  "amount": 250.0,
+  "kind": "FULL | DOWN_PAYMENT | BALANCE",
+  "fee_total": 500.0,
+  "down_payment": 250.0,
+  "balance_due": 250.0,
   "currency": "PHP",
   "method": "GCASH | CARD | CASH",
   "status": "PENDING | PAID | FAILED | EXPIRED | REFUNDED | VOID",
@@ -1309,6 +1519,9 @@ Payment object:
   "expires_at": "2026-10-26T12:34:56Z",
   "paid_at": null,
   "failure_reason": null,
+  "refunded_at": null,
+  "refund_reason": null,
+  "refund_reference": null,
   "created_at": "…",
   "updated_at": "…"
 }
@@ -1322,7 +1535,9 @@ Requires authentication. Receptionist or owner — clinic admins get `403`
 
 Creates the payment for a booking. The slot must still be `AVAILABLE`; owners
 pay only for their own pets and must pass the `screening_id` their booking will
-use. Amount always comes from the clinic's consultation fee.
+use. The amount always comes from the clinic's consultation fee: owners are
+charged 50% (`kind = DOWN_PAYMENT`) and staff at the counter pay the full fee
+(`kind = FULL`).
 
 Allowed methods: staff `GCASH | CARD | CASH`, owners `GCASH | CARD` only.
 `CASH` is stored as `PAID` immediately (recorded at the counter); the other
@@ -1445,7 +1660,9 @@ Requires authentication. Receptionist or owner (the payer) — clinic admins get
 admins may read the payment.
 
 Only `PENDING` payments can be cancelled → `VOID`. Settled payments return
-`409 { "code": "PAYMENT_PROCESSED" }` (refunds are handled separately).
+`409 { "code": "PAYMENT_PROCESSED" }`; there is no staff endpoint to manually
+void or refund a settled payment. Automatic refunds are created by owner
+cancellation after reschedule or receptionist cancellation, as described above.
 
 ---
 
@@ -1538,6 +1755,13 @@ geocoded, or `null` when no map location is available yet. A clinic without
 coordinates remains in the list and is still bookable; the mobile app simply
 does not render a pin for it. This endpoint only reads cached coordinates and
 never calls the geocoding provider.
+
+## GET /api/owner/vets/
+
+Returns bookable veterinarians at the requested clinic. Query params:
+`clinic_id` (required), `date` (optional). Each row includes `stf_id`,
+`full_name`, `email`, `profile_picture` (URL or `null`), and
+`available_count` (`null` when no date was supplied).
 
 ---
 
@@ -1741,7 +1965,7 @@ Query params:
 Response (200): Array of { id, appointment_id, screening_id, pet_id, pet_name, veterinarian,
 chief_complaint, subjective, objective, assessment, plan, diagnosis,
 specific_disease, prescription_id, treatment, notes, follow_up_required,
-follow_up_target_date, created_at }
+follow_up_target_date, follow_up_appointment, created_at }
 
 `specific_disease` is `null` when no specific disease/subtype is recorded.
 `prescription_id` is the linked prescription UUID when one exists, otherwise
@@ -1751,7 +1975,10 @@ or `null` if none is linked. A different pet's screening is never returned.
 The owner app uses it for **View Screening**. This is a read-only link and does
 not depend on prediction/diagnosis agreement or screening comparison metadata.
 `follow_up_required` defaults to `false`; `follow_up_target_date` is `null`
-when no follow-up is requested.
+when no follow-up is requested. `follow_up_appointment` is `null` until a
+non-deleted follow-up appointment exists; otherwise it contains its `id`,
+`status`, `scheduled_at`, and `consultation_id`. `consultation_id` is returned
+only after the follow-up appointment is completed and has a consultation.
 
 ---
 
@@ -2744,6 +2971,25 @@ Cross-clinic disease distribution. Query params: `clinic_id`, `date_from` /
 with severity), `confirmed_by_disease` (consultation free text grouped
 case-insensitively, top 20), `severity_breakdown`, and a monthly `trend`.
 
+## GET /api/super-admin/analytics/consultation-outcomes/
+
+Super Admin only. Paginated, read-only comparison of the on-device AI
+prediction with the veterinarian's primary diagnosis. Claude image-review
+results are not included. Linked consultations with an image and a saved
+comparison are returned. `disease_code` may be `ALLERGIC_DERMATITIS`,
+`BACTERIAL`, `FUNGAL`, `HOTSPOT`, `MANGE`, or `OTHER`. `OTHER` includes primary
+vet diagnoses outside the five supported classifier classes and appears only
+under `not_matched`. Query params: `clinic_id`, `disease_code`, `outcome`
+(`matched` or `not_matched`), `date_from` / `date_to` (consultation creation
+date), `page`, `page_size`.
+
+## POST /api/super-admin/analytics/consultation-outcomes/
+
+Super Admin only. Downloads a ZIP for the requested `disease_code` and
+`outcome`, with screening images and a `manifest.csv` containing consultation
+and prediction metadata. Accepts the same clinic/date filters. Exports are
+limited to 50 images and 50 MB, and each export is audit-logged.
+
 ---
 
 # 11. User Management Endpoints (Clinic Admin)
@@ -2952,7 +3198,31 @@ patient checks in. Both reference the appointment through
 `ntf_type` values: APPOINTMENT_CREATED, APPOINTMENT_CONFIRMED, APPOINTMENT_CANCELLED,
 APPOINTMENT_RESCHEDULED, APPOINTMENT_REMINDER, CONSULTATION_AVAILABLE,
 PRESCRIPTION_AVAILABLE, VACCINATION_REMINDER, AI_SCREENING_COMPLETED,
-AI_SCREENING_REVIEWED, PAYMENT_COMPLETED, PAYMENT_EXPIRED, SYSTEM.
+AI_SCREENING_REVIEWED, PAYMENT_COMPLETED, PAYMENT_EXPIRED, PAYMENT_REFUNDED,
+SYSTEM.
+
+`PAYMENT_REFUNDED` is sent to the owner when an appointment cancellation (owner
+or receptionist) refunds a `PAID` consultation fee, and its
+`ntf_reference_table` is `PAYMENT`.
+
+`VACCINATION_REMINDER` reaches the owner when their pet's latest vaccination
+dose per series falls due (within 14 days) or is up to 90 days overdue, in
+clinic-local (Asia/Manila) time. Two kinds exist:
+
+- The automatic scan (lazy, when the owner opens the notification list or
+  unread count) creates title `Vaccination Due Soon` / `Vaccination Overdue`
+  with the recorded-due-date message, deduplicated on owner, type, reference,
+  title, and message so each stage is sent exactly once and a Due soon notice
+  never blocks the later Overdue one. It is in-app only.
+- The receptionist action `POST /api/receptionist/vaccinations/{id}/remind/`
+  creates title `Clinic reminder` naming the clinic, deduplicated per
+  (vaccination, stage) among clinic-sent reminders, and also emails the same
+  text to the owner after the transaction commits. Email failures are logged
+  and never fail the request; a failed email is not retried for that stage
+  because the in-app notification already exists.
+
+Both reference `ntf_reference_table = "VACCINATION"` with the vaccination id
+and may coexist for the same vaccination and stage. No push is sent.
 
 `APPOINTMENT_RESCHEDULED` notifications are sent to the owner when the clinic
 moves an appointment. Only the notification for the latest move carries
@@ -3320,7 +3590,9 @@ Scoping notes:
   on `PAY_PAID_AT` (the moment the money was confirmed: cash recorded at
   checkout, or the provider webhook/mocked confirmation). `PENDING`, `FAILED`,
   `EXPIRED`, `REFUNDED`, and `VOID` never count; a payment collected but never
-  booked still counts.
+  booked still counts. Refunding a payment flips its status, so its amount
+  leaves the revenue of the original `PAY_PAID_AT` period; no negative
+  adjustment is written on the refund date.
 - `vet_id` narrows the sum to payments linked to that veterinarian's
   appointments (`PAYMENT.APT_ID → APPOINTMENT.STF_ID`); payments without an
   appointment link are excluded only under `vet_id`, never in the unfiltered
@@ -3351,8 +3623,8 @@ Clinic and veterinarian scope always come from the caller's staff profile, so a
 veterinarian can only read appointments assigned to them. A client-supplied
 `vet_id` is ignored on these endpoints.
 
-Date parameters, validation errors, default window, comparison window, and
-rate denominators are identical to section 15.
+Date parameters, validation errors, default window, and comparison window
+are identical to section 15. Rate denominators differ: see below.
 
 ## GET /api/veterinarian/reports/summary/
 
@@ -3377,6 +3649,12 @@ Unlike `/api/reports/summary/`, this payload has no `new_patients` key:
 new-patient counts are clinic-wide and are not part of a veterinarian's
 appointment analytics.
 
+Vet Analytics uses `total_appointments` as the denominator for
+`completion_rate`, `no_show_rate`, and `cancellation_rate`, including
+upcoming and cancelled appointments. The KPIs therefore reconcile with the
+status breakdown: a future-scheduled `COMPLETED` visit still counts, and an
+early completion can never push a rate above 100%.
+
 ## GET /api/veterinarian/reports/appointments/
 
 Response 200 has the same `series` and `by_status` shape as
@@ -3394,6 +3672,6 @@ Its "This month" preset spans the full calendar month (the 1st through the
 last day), matching the Consultations month filter, so a cancellation
 scheduled later in the month is included. This differs from Clinic Admin
 Reports, whose This month and This year presets are month-to-date and
-year-to-date. Vet Analytics keeps This year as year-to-date. Completion and
-no-show rates still use elapsed, non-cancelled appointments; the cancellation
-rate uses every appointment in the range, including upcoming ones.
+year-to-date. Vet Analytics keeps This year as year-to-date. Completion,
+no-show, and cancellation rates all divide by every appointment in the
+range, including upcoming and cancelled ones.

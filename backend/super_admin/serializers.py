@@ -76,6 +76,23 @@ class CreateClinicAdminSerializer(serializers.Serializer):
             )
 
 
+class SetClinicAdminPasswordSerializer(serializers.Serializer):
+    password = serializers.CharField(write_only=True, trim_whitespace=False)
+
+    def validate_password(self, value):
+        if len(value) < 16:
+            raise serializers.ValidationError('Password must be at least 16 characters long.')
+        if not re.search(r'[A-Z]', value):
+            raise serializers.ValidationError('Password must include an uppercase letter.')
+        if not re.search(r'[a-z]', value):
+            raise serializers.ValidationError('Password must include a lowercase letter.')
+        if not re.search(r'\d', value):
+            raise serializers.ValidationError('Password must include a number.')
+        if not re.search(r'[^A-Za-z0-9]', value):
+            raise serializers.ValidationError('Password must include a special character.')
+        return value
+
+
 class OwnerListSerializer(serializers.ModelSerializer):
     id = serializers.UUIDField(source='own_id', read_only=True)
     user_id = serializers.UUIDField(source='usr_id.usr_id', read_only=True)

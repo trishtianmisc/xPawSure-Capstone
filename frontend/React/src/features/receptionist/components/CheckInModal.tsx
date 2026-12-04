@@ -2,7 +2,10 @@ import { useState } from 'react'
 
 import { Modal } from '../../../components/ui/Modal'
 import { formatDateTime, isoDate } from '../../../utils/format'
+import type { PaymentMethod } from '../../payments/types/payment.types'
 import { useAppointments, useUpdateAppointmentStatus } from '../hooks/useAppointments'
+import type { Appointment } from '../types/receptionist.types'
+import { CheckInPaymentModal } from './CheckInPaymentModal'
 
 interface CheckInModalProps {
   open: boolean
@@ -12,6 +15,7 @@ interface CheckInModalProps {
 /** Dashboard quick action: find today's confirmed appointment and check it in. */
 export function CheckInModal({ open, onClose }: CheckInModalProps) {
   const [search, setSearch] = useState('')
+  const [checkInTarget, setCheckInTarget] = useState<Appointment | null>(null)
   const updateStatus = useUpdateAppointmentStatus()
   const { data, isLoading } = useAppointments({
     date: isoDate(),
@@ -27,6 +31,19 @@ export function CheckInModal({ open, onClose }: CheckInModalProps) {
       (apt.pet_name ?? '').toLowerCase().includes(needle) ||
       (apt.owner_name ?? '').toLowerCase().includes(needle),
   )
+
+  function handleCheckIn(method: PaymentMethod) {
+    if (!checkInTarget) return
+    updateStatus.mutate(
+      {
+        aptId: checkInTarget.apt_id,
+        status: 'CHECKED_IN',
+        balanceConfirmed: true,
+        balanceMethod: method,
+      },
+      { onSuccess: () => setCheckInTarget(null) },
+    )
+  }
 
   return (
     <Modal open={open} onClose={onClose} title="Check in a patient">
@@ -68,9 +85,7 @@ export function CheckInModal({ open, onClose }: CheckInModalProps) {
               <button
                 type="button"
                 disabled={updateStatus.isPending}
-                onClick={() =>
-                  updateStatus.mutate({ aptId: apt.apt_id, status: 'CHECKED_IN' })
-                }
+                onClick={() => setCheckInTarget(apt)}
                 className="shrink-0 rounded-lg bg-emerald-700 px-3 py-1.5 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:opacity-50"
               >
                 Check in
@@ -79,6 +94,13 @@ export function CheckInModal({ open, onClose }: CheckInModalProps) {
           ))
         )}
       </div>
+      <CheckInPaymentModal
+        open={checkInTarget !== null}
+        onClose={() => setCheckInTarget(null)}
+        onConfirm={handleCheckIn}
+        isPending={updateStatus.isPending}
+        petName={checkInTarget?.pet_name}
+      />
     </Modal>
   )
 }

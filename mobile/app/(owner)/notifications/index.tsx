@@ -30,6 +30,7 @@ const TYPE_ICONS: Record<string, IconName> = {
   AI_SCREENING_REVIEWED: 'clipboard-check-outline',
   PAYMENT_COMPLETED: 'cash',
   PAYMENT_EXPIRED: 'clock-outline',
+  PAYMENT_REFUNDED: 'cash-refund',
   SYSTEM: 'information-outline',
 }
 
@@ -154,6 +155,8 @@ export default function NotificationsScreen() {
     } else if (notification.ntf_reference_table === 'PAYMENT') {
       // Payment ids are not appointment ids: open the receipts list instead.
       router.push('/(owner)/payments')
+    } else if (notification.ntf_reference_table === 'VACCINATION') {
+      router.push('/(owner)/records')
     }
   }
 

@@ -1,3 +1,5 @@
+import type { AppointmentPaymentSummary } from '../../payments/types/payment.types'
+
 export type AppointmentType = 'CONSULTATION' | 'FOLLOW_UP' | 'VACCINATION' | 'AI_REVIEW' | 'EMERGENCY'
 export type AppointmentStatus =
   | 'REVIEW'
@@ -97,6 +99,7 @@ export interface AppointmentDetail extends Omit<Appointment, 'screening'> {
   owner_email: string | null
   apt_cancellation_reason: string | null
   apt_updated_at: string
+  payment: AppointmentPaymentSummary | null
 }
 
 export interface AppointmentListResponse {
@@ -185,6 +188,8 @@ export interface VaccinationRecord {
   notes: string | null
   source: 'VET' | 'OWNER'
   created_at: string
+  due_status: 'DUE_SOON' | 'OVERDUE' | null
+  owner_reminded: boolean
 }
 
 /** Appointment row in a pet's history; deliberately free of clinical data. */
