@@ -446,11 +446,6 @@ class AppointmentDetailView(APIView):
             )
 
         is_cancelling = new_status == AppointmentStatus.CANCELLED
-        balance_confirmed = request.data.get('balance_confirmed') in (
-            True, 'true', 'True', '1', 1,
-        )
-        balance_method = request.data.get('balance_method')
-
         # A receptionist cancelling while a vet request is open is acting on
         # that request: give the cancellation a neutral, owner-safe reason
         # (the stored text may be shown to the owner) when none was supplied.
@@ -471,8 +466,6 @@ class AppointmentDetailView(APIView):
                 refund_requires_reschedule=False,
                 refund_reason='Receptionist cancelled the appointment.',
                 ip_address=request.META.get('REMOTE_ADDR'),
-                balance_confirmed=balance_confirmed,
-                balance_method=balance_method,
             )
         except InvalidTransitionError as e:
             return Response(
@@ -487,6 +480,46 @@ class AppointmentDetailView(APIView):
 
         serializer = ReceptionistAppointmentDetailSerializer(appointment)
         return Response(serializer.data)
+
+
+class RecordAppointmentBalanceCashView(APIView):
+    """Record cash for an appointment balance without checking the patient in."""
+
+    permission_classes = [IsReceptionist]
+
+    def post(self, request, apt_id):
+        appointment = AppointmentService.get_appointment_detail(apt_id)
+        clinic_id = AppointmentDetailView._get_clinic_id(request)
+        if (
+            appointment is None
+            or clinic_id is None
+            or appointment.cln_id_id != clinic_id
+        ):
+            return Response(
+                {'detail': 'Appointment not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        try:
+            payment = PaymentService.record_balance(
+                appointment=appointment,
+                method='CASH',
+                actor_user_id=request.user.usr_id,
+                ip_address=request.META.get('REMOTE_ADDR'),
+            )
+        except PaymentError as exc:
+            return Response(exc.as_dict(), status=exc.status_code)
+        except ValueError:
+            return Response(
+                {'detail': 'Appointment not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if payment is None:
+            return Response(
+                {'detail': 'There is no remaining balance to record.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+        from payments.serializers import PaymentSerializer
+        return Response(PaymentSerializer(payment).data, status=status.HTTP_200_OK)
 
 
 class AppointmentRequestDeclineView(APIView):

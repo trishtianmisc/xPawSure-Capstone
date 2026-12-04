@@ -1013,6 +1013,10 @@ The `payment` summary is included for receptionist, veterinarian, owner, and
 clinic-admin appointment details. Web/mobile receipts also read the same refund
 fields from the payment endpoints.
 
+Receptionist appointment list rows also include this read-only payment summary
+so quick check-in actions can be shown only when the server reports the balance
+as paid (or no balance is due).
+
 Clinic Admin receives a narrower, read-only summary for oversight: no
 consultation, prescription, or other clinical records. It carries the owner's
 contact details and both profile images (`pet_profile_image` and
@@ -1074,6 +1078,23 @@ This endpoint is the only way to perform `REVIEW -> CONFIRMATION` or
 
 ---
 
+## POST /api/owner/appointments/{id}/balance-checkout/
+
+Requires authentication. Owner only; the appointment must belong to one of the
+owner's pets, be `PENDING` or `CONFIRMED`, and have a paid down payment with a
+remaining balance. The client sends only `method` (`GCASH` or `CARD`); the API
+calculates the amount. A pending checkout is not considered paid. On provider
+settlement the `BALANCE` row remains separate from the down-payment receipt and
+does not change appointment status.
+
+## POST /api/appointments/{id}/balance/cash/
+
+Requires authentication. Receptionist only, within the receptionist's clinic.
+The appointment must be `CONFIRMED` and within the clinic-local check-in window.
+Records a `PAID` `BALANCE` row with method/provider `CASH` without changing the
+appointment status. The receptionist can check the patient in after the API
+reports that the balance is paid. Requests are idempotent.
+
 ## POST /api/owner/appointments/{id}/checkout/
 
 Requires authentication. Owner only; the appointment must belong to one of the
@@ -1091,7 +1112,8 @@ Request:
 }
 
 The amount is always 50% of the clinic's consultation fee
-(`kind = DOWN_PAYMENT`); the balance is collected at check-in. A pending
+(`kind = DOWN_PAYMENT`); the owner may optionally pay the remaining balance
+online before check-in. A pending
 attempt is reused, so tapping Pay twice does not create duplicate payments. A
 failed, expired, or void attempt stays as history and a new attempt is
 created.
@@ -1142,20 +1164,12 @@ Request body:
 
 {
   "status": "CONFIRMED | CHECKED_IN | COMPLETED | CANCELLED | NO_SHOW",
-  "cancellation_reason": "string (optional)",
-  "balance_confirmed": true,
-  "balance_method": "CASH | GCASH | CARD"
+  "cancellation_reason": "string (optional)"
 }
 
-`balance_confirmed` and `balance_method` are required only when checking in
-an appointment whose `balance_due` is greater than `0` (an owner
-`DOWN_PAYMENT` or no payment yet). The receptionist confirms the patient paid
-the remaining balance at the counter and selects how. The backend records a
-`PAID` `BALANCE` payment in the same transaction as the status change. Missing
-confirmation returns `400 "Confirm the remaining balance was paid before
-checking in."`; a missing method returns `400 "Choose how the remaining
-balance was paid."`; an unsupported method returns `400 "This payment method
-is not available for the balance."`.
+Check-in does not record payment. When a balance is due, the backend rejects
+check-in until the owner balance checkout has settled or reception has recorded
+cash using `POST /api/appointments/{id}/balance/cash/`.
 
 Time-based rules (clinic timezone "now"):
 
@@ -1165,19 +1179,20 @@ Time-based rules (clinic timezone "now"):
   `{ "detail": "Cannot check in before the appointment date." }`. Check-in is
   allowed at any time on the appointment's date, even before the scheduled
   slot time.
+- Cash recording and check-in are allowed only through the 60-minute no-show
+  grace period after the scheduled time. After that, the appointment's
+  check-in window is closed.
 - Marking `NO_SHOW` before the scheduled time returns `400`:
   `{ "detail": "Cannot mark an appointment as no-show before its scheduled time." }`
-- `NO_SHOW` is allowed immediately once the scheduled time has passed (no grace
-  period on this endpoint). `CHECKED_IN` is not blocked for late arrivals; the
-  60-minute grace period (`NO_SHOW_GRACE_MINUTES`) only gates the read-time
-  auto-close (`AppointmentService.close_past_due`) and the UI's Check In
-  action.
+- `NO_SHOW` is allowed immediately once the scheduled time has passed. The
+  60-minute grace period (`NO_SHOW_GRACE_MINUTES`) gates read-time auto-close
+  and the `CHECKED_IN` action.
 - Invalid status transitions still return `400` as before.
 - `REVIEW` and `CONFIRMATION` may only transition to `CANCELLED` through this
   endpoint. Scheduling a `REVIEW` follow-up uses the dedicated confirm endpoint.
 - Cancelling an appointment refunds every `PAID` payment for the visit
   automatically in full, regardless of reschedule. This includes the owner's
-  down/full payment and any balance recorded at check-in. The response
+  down/full payment and any online or staff-recorded balance. The response
   `payment` summary becomes `REFUNDED`; each refund is stamped with
   `refund_reason = "Receptionist cancelled the appointment."`, a unique
   `RFD-YYYYMMDD-XXXXXX` reference, a `REFUNDED` payment event,

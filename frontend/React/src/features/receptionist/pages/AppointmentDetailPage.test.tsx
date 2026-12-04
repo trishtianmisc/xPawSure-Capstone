@@ -8,6 +8,7 @@ import {
   useAppointmentDetail,
   useConfirmFollowUp,
   useDeclineVetRequest,
+  useRecordBalanceCash,
   useRescheduleAppointment,
   useUpdateAppointmentStatus,
 } from '../hooks/useAppointments'
@@ -21,6 +22,7 @@ vi.mock('../hooks/useAppointments', () => ({
   useDeclineVetRequest: vi.fn(),
   useRescheduleAppointment: vi.fn(),
   useConfirmFollowUp: vi.fn(),
+  useRecordBalanceCash: vi.fn(),
 }))
 
 vi.mock('../hooks/useAvailableSlots', () => ({
@@ -116,9 +118,13 @@ describe('AppointmentDetailPage check-in gate', () => {
       mutate: vi.fn(),
       isPending: false,
     } as unknown as ReturnType<typeof useRescheduleAppointment>)
+    vi.mocked(useRecordBalanceCash).mockReturnValue({
+      mutate: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useRecordBalanceCash>)
   })
 
-  it('disables Check In until the appointment date', () => {
+  it('hides Check In until the appointment date', () => {
     vi.mocked(useAppointmentDetail).mockReturnValue({
       data: appointment(TOMORROW),
       isLoading: false,
@@ -129,14 +135,7 @@ describe('AppointmentDetailPage check-in gate', () => {
 
     renderPage()
 
-    const button = screen.getByRole('button', { name: 'Check In' })
-    expect(button).toBeDisabled()
-    expect(button).toHaveAttribute(
-      'title',
-      expect.stringContaining('Check-in opens on'),
-    )
-
-    fireEvent.click(button)
+    expect(screen.queryByRole('button', { name: 'Check In' })).toBeNull()
     expect(mutate).not.toHaveBeenCalled()
   })
 
@@ -158,24 +157,26 @@ describe('AppointmentDetailPage check-in gate', () => {
     fireEvent.click(button)
     expect(mutate).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Yes, paid in full' }))
-    fireEvent.click(screen.getByLabelText('Cash'))
-    fireEvent.click(screen.getByRole('button', { name: 'Check in patient' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Check In' }).at(-1)!)
 
     expect(mutate).toHaveBeenCalledWith(
       {
         aptId: 'apt-1',
         status: 'CHECKED_IN',
-        balanceConfirmed: true,
-        balanceMethod: 'CASH',
       },
       expect.objectContaining({ onSuccess: expect.any(Function) }),
     )
   })
 
-  it('does not check in when the balance has not been paid', () => {
+  it('shows cash recording instead of Check In when balance is due', () => {
+    const paidDownPayment = {
+      kind: 'DOWN_PAYMENT',
+      status: 'PAID',
+      balance_due: 250,
+      balance_paid: false,
+    } as unknown as AppointmentPaymentSummary
     vi.mocked(useAppointmentDetail).mockReturnValue({
-      data: appointment(TODAY_LATE),
+      data: appointment(TODAY_LATE, paidDownPayment),
       isLoading: false,
       error: null,
       refetch: vi.fn(),
@@ -184,9 +185,8 @@ describe('AppointmentDetailPage check-in gate', () => {
 
     renderPage()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Check In' }))
-    fireEvent.click(screen.getByRole('button', { name: 'No, not yet' }))
-
+    expect(screen.queryByRole('button', { name: 'Check In' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Paid using Cash' })).toBeInTheDocument()
     expect(mutate).not.toHaveBeenCalled()
   })
 })
@@ -216,6 +216,10 @@ describe('AppointmentDetailPage payment card', () => {
       mutate: vi.fn(),
       isPending: false,
     } as unknown as ReturnType<typeof useRescheduleAppointment>)
+    vi.mocked(useRecordBalanceCash).mockReturnValue({
+      mutate: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useRecordBalanceCash>)
     vi.mocked(useAppointmentDetail).mockReturnValue({
       data: appointment(TOMORROW),
       isLoading: false,
@@ -325,6 +329,10 @@ describe('AppointmentDetailPage not-found state', () => {
       mutate: vi.fn(),
       isPending: false,
     } as unknown as ReturnType<typeof useRescheduleAppointment>)
+    vi.mocked(useRecordBalanceCash).mockReturnValue({
+      mutate: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useRecordBalanceCash>)
     vi.mocked(useUpdateAppointmentStatus).mockReturnValue({
       mutate: vi.fn(),
       isPending: false,

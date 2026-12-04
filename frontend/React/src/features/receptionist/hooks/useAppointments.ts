@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useToast } from '../../../components/ui/ToastContext'
 import { apiErrorMessage } from '../../../utils/error'
-import type { PaymentMethod } from '../../payments/types/payment.types'
 import {
   listAppointments,
   getAppointmentDetail,
@@ -9,6 +8,7 @@ import {
   declineVetRequest,
   rescheduleAppointment,
   updateAppointmentStatus,
+  recordBalanceCash,
 } from '../services/appointment.service'
 
 const STATUS_TOAST: Record<string, string> = {
@@ -78,22 +78,12 @@ export function useUpdateAppointmentStatus() {
       aptId,
       status,
       cancellationReason,
-      balanceConfirmed,
-      balanceMethod,
     }: {
       aptId: string
       status: string
       cancellationReason?: string
-      balanceConfirmed?: boolean
-      balanceMethod?: PaymentMethod
     }) =>
-      updateAppointmentStatus(
-        aptId,
-        status,
-        cancellationReason,
-        balanceConfirmed,
-        balanceMethod,
-      ),
+      updateAppointmentStatus(aptId, status, cancellationReason),
     onSuccess: (_data, vars) => {
       queryClient.invalidateQueries({ queryKey: ['receptionist', 'appointments'] })
       queryClient.invalidateQueries({ queryKey: ['receptionist', 'appointment', vars.aptId] })
@@ -104,6 +94,21 @@ export function useUpdateAppointmentStatus() {
     onError: (error) => {
       showToast(apiErrorMessage(error), 'error')
     },
+  })
+}
+
+export function useRecordBalanceCash() {
+  const queryClient = useQueryClient()
+  const { showToast } = useToast()
+  return useMutation({
+    mutationFn: (aptId: string) => recordBalanceCash(aptId),
+    onSuccess: (_data, aptId) => {
+      queryClient.invalidateQueries({ queryKey: ['receptionist', 'appointments'] })
+      queryClient.invalidateQueries({ queryKey: ['receptionist', 'appointment', aptId] })
+      queryClient.invalidateQueries({ queryKey: ['payments'] })
+      showToast('Cash balance payment recorded')
+    },
+    onError: (error) => showToast(apiErrorMessage(error), 'error'),
   })
 }
 

@@ -1,8 +1,10 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { isoDate } from '../../../utils/format'
 import {
   useAppointments,
+  useRecordBalanceCash,
   useUpdateAppointmentStatus,
 } from '../hooks/useAppointments'
 import { CheckInModal } from './CheckInModal'
@@ -10,6 +12,7 @@ import { CheckInModal } from './CheckInModal'
 vi.mock('../hooks/useAppointments', () => ({
   useAppointments: vi.fn(),
   useUpdateAppointmentStatus: vi.fn(),
+  useRecordBalanceCash: vi.fn(),
 }))
 
 const confirmedRow = (aptId: string, pet: string, owner: string) => ({
@@ -21,7 +24,7 @@ const confirmedRow = (aptId: string, pet: string, owner: string) => ({
   vet_name: 'Vera Vet',
   apt_type: 'CONSULTATION',
   apt_status: 'CONFIRMED',
-  apt_scheduled_at: '2026-11-12T09:00:00+08:00',
+  apt_scheduled_at: `${isoDate()}T23:59:00+08:00`,
   apt_created_at: '2026-11-01T00:00:00+08:00',
 })
 
@@ -38,6 +41,10 @@ describe('CheckInModal', () => {
       mutate,
       isPending: false,
     } as unknown as ReturnType<typeof useUpdateAppointmentStatus>)
+    vi.mocked(useRecordBalanceCash).mockReturnValue({
+      mutate: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useRecordBalanceCash>)
     vi.mocked(useAppointments).mockReturnValue({
       data: {
         total: 2,
@@ -66,16 +73,12 @@ describe('CheckInModal', () => {
     fireEvent.click(rows[0])
     expect(mutate).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Yes, paid in full' }))
-    fireEvent.click(screen.getByLabelText('Cash'))
-    fireEvent.click(screen.getByRole('button', { name: 'Check in patient' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Check In' }))
 
     expect(mutate).toHaveBeenCalledWith(
       {
         aptId: 'apt-1',
         status: 'CHECKED_IN',
-        balanceConfirmed: true,
-        balanceMethod: 'CASH',
       },
       expect.objectContaining({ onSuccess: expect.any(Function) }),
     )

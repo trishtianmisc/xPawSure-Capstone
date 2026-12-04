@@ -18,6 +18,7 @@ import { NeedsAttentionPanel } from './NeedsAttentionPanel'
 vi.mock('../hooks/useAppointments', () => ({
   useAppointments: vi.fn(),
   useUpdateAppointmentStatus: vi.fn(),
+  useRecordBalanceCash: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
 }))
 
 vi.mock('../hooks/useDashboardStats', () => ({

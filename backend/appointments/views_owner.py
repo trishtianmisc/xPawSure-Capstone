@@ -430,6 +430,51 @@ class OwnerFollowUpCheckoutView(APIView):
         )
 
 
+class OwnerBalanceCheckoutView(APIView):
+    """Create or resume online checkout for a confirmed appointment balance."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request, apt_id):
+        owner_profile = _get_owner_profile(request.user)
+        if not owner_profile:
+            return Response(
+                {'detail': 'Owner profile not found.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        appointment = AppointmentService.get_appointment_detail(apt_id)
+        if (
+            not appointment
+            or appointment.apt_deleted_at is not None
+            or appointment.pet_id.own_id_id != owner_profile.own_id
+        ):
+            return Response(
+                {'detail': 'Appointment not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        method = request.data.get('method')
+        if method not in PaymentService.OWNER_METHODS:
+            return Response(
+                {'detail': 'method must be GCASH or CARD.', 'code': 'VALIDATION_ERROR'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            payment = PaymentService.create_balance_checkout(
+                appointment=appointment,
+                owner=owner_profile,
+                method=method,
+                actor_user_id=request.user.usr_id,
+                ip_address=request.META.get('REMOTE_ADDR'),
+            )
+        except PaymentError as exc:
+            return Response(exc.as_dict(), status=exc.status_code)
+
+        return Response(PaymentSerializer(payment).data, status=status.HTTP_201_CREATED)
+
+
 class OwnerAppointmentCancelView(APIView):
     permission_classes = [IsOwner]
 

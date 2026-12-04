@@ -1038,8 +1038,7 @@ class AppointmentService:
     def update_status(
         apt_id, new_status, user_id, cancellation_reason=None,
         refund_on_cancellation=False, refund_requires_reschedule=True,
-        refund_reason=None, ip_address=None, balance_confirmed=False,
-        balance_method=None,
+        refund_reason=None, ip_address=None,
     ):
         try:
             appointment = Appointment.objects.select_for_update().get(apt_id=apt_id)
@@ -1069,32 +1068,22 @@ class AppointmentService:
                 raise InvalidTransitionError(
                     'Cannot check in before the appointment date.',
                 )
+            if now > appointment.apt_scheduled_at + timedelta(
+                minutes=NO_SHOW_GRACE_MINUTES,
+            ):
+                raise InvalidTransitionError(
+                    'The check-in window for this appointment has passed.',
+                )
 
-            # Owners pay 50% online; the remaining balance is collected at the
-            # counter. A check-in is only valid once the receptionist confirms
-            # that money and records how it was paid.
-            from payments.services import PaymentError, PaymentService
+            # Payment recording is a separate action. Check-in only proceeds
+            # after the balance ledger reports the visit as fully paid.
+            from payments.services import PaymentService
 
             summary = PaymentService.balance_summary(appointment)
             if summary['balance_due'] > 0:
-                if not balance_confirmed:
-                    raise InvalidTransitionError(
-                        'Confirm the remaining balance was paid before '
-                        'checking in.',
-                    )
-                if not balance_method:
-                    raise InvalidTransitionError(
-                        'Choose how the remaining balance was paid.',
-                    )
-                try:
-                    PaymentService.record_balance(
-                        appointment=appointment,
-                        method=balance_method,
-                        actor_user_id=user_id,
-                        ip_address=ip_address,
-                    )
-                except PaymentError as exc:
-                    raise InvalidTransitionError(exc.detail) from exc
+                raise InvalidTransitionError(
+                    'Record the remaining balance payment before checking in.',
+                )
         if new_status == AppointmentStatus.NO_SHOW and not is_past_due:
             raise InvalidTransitionError(
                 'Cannot mark an appointment as no-show before its '
@@ -1620,7 +1609,7 @@ class AppointmentService:
             cln_id_id=clinic_id, apt_deleted_at__isnull=True,
         ).select_related(
             'pet_id', 'stf_id__usr_id', 'apt_created_by',
-            'apt_requested_by__usr_id',
+            'apt_requested_by__usr_id', 'payment',
         )
 
         if date:
@@ -1738,7 +1727,7 @@ class AppointmentService:
                 'pet_id', 'pet_id__own_id', 'pet_id__brd_id',
                 'stf_id__usr_id', 'cln_id', 'apt_created_by',
                 'apt_screening', 'apt_screening__dis_id',
-                'apt_requested_by__usr_id', 'apt_resolved_by',
+                'apt_requested_by__usr_id', 'apt_resolved_by', 'payment',
             ).get(apt_id=apt_id)
         except Appointment.DoesNotExist:
             return None

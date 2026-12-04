@@ -4,7 +4,7 @@ from datetime import datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import DecimalField, Q, Sum
 from django.db.models.functions import Coalesce
@@ -108,17 +108,14 @@ class PaymentService:
         """Payment position for an appointment, shared by check-in and reads.
 
         The linked payment is either a FULL counter payment or the owner's
-        DOWN_PAYMENT. The remaining balance is only collectible at check-in;
-        the receptionist records it as a separate BALANCE payment (kept in
-        metadata because APT_ID is one-to-one).
+        DOWN_PAYMENT. The remaining balance is recorded separately as a
+        BALANCE payment (kept in metadata because APT_ID is one-to-one).
         """
         fee = cls.get_fee(appointment.cln_id_id)
-        base = (
-            Payment.objects
-            .filter(apt_id_id=appointment.apt_id)
-            .order_by('-pay_created_at')
-            .first()
-        )
+        try:
+            base = appointment.payment
+        except ObjectDoesNotExist:
+            base = None
         balance_payment = (
             Payment.objects
             .filter(
@@ -651,6 +648,172 @@ class PaymentService:
         )
         return payment
 
+    @classmethod
+    @transaction.atomic
+    def create_balance_checkout(
+        cls, *, appointment, owner, method, actor_user_id=None, ip_address=None,
+    ) -> Payment:
+        """Create or resume an owner's online checkout for the visit balance."""
+        from appointments.models import Appointment, AppointmentStatus
+        from appointments.services import NO_SHOW_GRACE_MINUTES
+
+        appointment = (
+            Appointment.objects
+            .select_for_update()
+            .select_related('pet_id', 'cln_id')
+            .filter(apt_id=appointment.apt_id, apt_deleted_at__isnull=True)
+            .first()
+        )
+        if appointment is None or appointment.pet_id.own_id_id != owner.own_id:
+            raise PaymentError(
+                'Appointment not found.',
+                code='APPOINTMENT_NOT_FOUND',
+                status_code=404,
+            )
+        if appointment.apt_status not in (
+            AppointmentStatus.PENDING,
+            AppointmentStatus.CONFIRMED,
+        ):
+            raise PaymentError(
+                'The balance can only be paid for a scheduled appointment.',
+                code='APPOINTMENT_NOT_PAYABLE',
+                status_code=409,
+            )
+        if timezone.now() > appointment.apt_scheduled_at + timedelta(
+            minutes=NO_SHOW_GRACE_MINUTES,
+        ):
+            raise PaymentError(
+                'The appointment balance payment window has passed.',
+                code='BALANCE_PAYMENT_WINDOW_CLOSED',
+                status_code=409,
+            )
+        if method not in cls.OWNER_METHODS:
+            raise PaymentError(
+                'method must be GCASH or CARD.',
+                code='METHOD_NOT_ALLOWED',
+                status_code=400,
+            )
+
+        summary = cls.balance_summary(appointment)
+        if summary['fee_total'] <= 0 or summary['balance_due'] <= 0:
+            raise PaymentError(
+                'There is no remaining balance to pay.',
+                code='BALANCE_NOT_DUE',
+                status_code=409,
+            )
+        base_payment = Payment.objects.filter(
+            apt_id_id=appointment.apt_id,
+            pay_status=PaymentStatus.PAID,
+        ).first()
+        if base_payment is None or base_payment.pay_kind != PaymentKind.DOWN_PAYMENT:
+            raise PaymentError(
+                'A paid down payment is required before paying the balance.',
+                code='DOWN_PAYMENT_REQUIRED',
+                status_code=409,
+            )
+
+        existing = (
+            Payment.objects.select_for_update()
+            .filter(
+                own_id=owner,
+                cln_id_id=appointment.cln_id_id,
+                pay_kind=PaymentKind.BALANCE,
+                pay_metadata__appointment_id=str(appointment.apt_id),
+            )
+            .order_by('-pay_created_at')
+            .first()
+        )
+        if existing is not None:
+            cls._expire_if_due(existing)
+            if existing.pay_status == PaymentStatus.PAID:
+                raise PaymentError(
+                    'The remaining balance is already paid.',
+                    code='BALANCE_ALREADY_PAID',
+                    status_code=409,
+                )
+            if existing.pay_status == PaymentStatus.PENDING:
+                if existing.pay_checkout_url:
+                    return existing
+                provider = cls._resolve_provider()
+                existing.pay_method = method
+                existing.pay_provider = provider.name
+                existing.pay_amount = summary['balance_due']
+                existing.pay_expires_at = (
+                    timezone.now()
+                    + timedelta(minutes=settings.PAYMENT_CHECKOUT_TTL_MINUTES)
+                )
+                existing.pay_metadata = {
+                    **(existing.pay_metadata or {}),
+                    'fee_total': str(summary['fee_total']),
+                    'down_payment': str(summary['down_payment']),
+                    'balance_due': str(summary['balance_due']),
+                }
+                existing.save(update_fields=[
+                    'pay_method', 'pay_provider', 'pay_amount', 'pay_expires_at',
+                    'pay_metadata', 'pay_updated_at',
+                ])
+                cls._create_provider_session(existing, provider)
+                return existing
+
+        provider = cls._resolve_provider()
+        payment = Payment.objects.create(
+            pay_reference=cls._new_reference(),
+            cln_id=appointment.cln_id,
+            own_id=owner,
+            pay_amount=summary['balance_due'],
+            pay_kind=PaymentKind.BALANCE,
+            pay_currency=settings.PAYMENT_CURRENCY,
+            pay_method=method,
+            pay_status=PaymentStatus.PENDING,
+            pay_provider=provider.name,
+            pay_expires_at=(
+                timezone.now()
+                + timedelta(minutes=settings.PAYMENT_CHECKOUT_TTL_MINUTES)
+            ),
+            pay_metadata={
+                'appointment_id': str(appointment.apt_id),
+                'pet_id': str(appointment.pet_id_id),
+                'pet_name': appointment.pet_id.pet_name,
+                'apt_type': appointment.apt_type,
+                'scheduled_at': appointment.apt_scheduled_at.isoformat(),
+                'booking_channel': 'owner_balance',
+                'fee_total': str(summary['fee_total']),
+                'down_payment': str(summary['down_payment']),
+                'balance_due': str(summary['balance_due']),
+            },
+        )
+        cls._create_provider_session(payment, provider)
+        cls._record_event(
+            payment,
+            PaymentEventType.CREATED,
+            {
+                'method': method,
+                'amount': str(payment.pay_amount),
+                'provider': payment.pay_provider,
+                'appointment_id': str(appointment.apt_id),
+                'kind': PaymentKind.BALANCE,
+            },
+        )
+        cls._audit(
+            action=AuditAction.PAYMENT_CREATED,
+            payment=payment,
+            user_id=actor_user_id,
+            description=(
+                f'Online balance checkout {payment.pay_reference} created for '
+                f'{payment.pay_amount} {settings.PAYMENT_CURRENCY} ({method})'
+            ),
+            new_values={
+                'pay_reference': payment.pay_reference,
+                'pay_amount': str(payment.pay_amount),
+                'pay_method': method,
+                'pay_status': payment.pay_status,
+                'appointment_id': str(appointment.apt_id),
+                'pay_kind': PaymentKind.BALANCE,
+            },
+            ip_address=ip_address,
+        )
+        return payment
+
     # ------------------------------------------------------------------
     # Booking gate
     # ------------------------------------------------------------------
@@ -791,7 +954,7 @@ class PaymentService:
         return payment
 
     # ------------------------------------------------------------------
-    # Remaining balance (collected at check-in)
+    # Remaining balance (owner online checkout or reception counter)
     # ------------------------------------------------------------------
     @classmethod
     @transaction.atomic
@@ -820,19 +983,100 @@ class PaymentService:
             .get(pk=appointment.pk)
         )
 
-        summary = cls.balance_summary(appointment)
-        existing = (
+        existing_paid = (
             Payment.objects
             .select_for_update()
             .filter(
                 pay_kind=PaymentKind.BALANCE,
+                pay_status=PaymentStatus.PAID,
                 pay_metadata__appointment_id=str(appointment.apt_id),
             )
             .order_by('-pay_created_at')
             .first()
         )
-        if existing is not None and existing.pay_status == PaymentStatus.PAID:
-            return existing
+        if existing_paid is not None:
+            return existing_paid
+
+        from appointments.models import AppointmentStatus
+        from appointments.services import (
+            NO_SHOW_GRACE_MINUTES,
+            get_clinic_timezone,
+        )
+        clinic_now = timezone.now().astimezone(
+            get_clinic_timezone(appointment.cln_id_id),
+        )
+        appointment_day = appointment.apt_scheduled_at.astimezone(
+            get_clinic_timezone(appointment.cln_id_id),
+        ).date()
+        if appointment.apt_status != AppointmentStatus.CONFIRMED:
+            raise PaymentError(
+                'Cash balance can only be recorded for a confirmed appointment.',
+                code='APPOINTMENT_NOT_PAYABLE',
+                status_code=409,
+            )
+        if clinic_now.date() < appointment_day:
+            raise PaymentError(
+                'Cash balance can only be recorded on or after the appointment date.',
+                code='CHECK_IN_NOT_OPEN',
+                status_code=409,
+            )
+        if clinic_now > appointment.apt_scheduled_at.astimezone(
+            get_clinic_timezone(appointment.cln_id_id),
+        ) + timedelta(minutes=NO_SHOW_GRACE_MINUTES):
+            raise PaymentError(
+                'The check-in window for this appointment has passed.',
+                code='CHECK_IN_WINDOW_CLOSED',
+                status_code=409,
+            )
+
+        summary = cls.balance_summary(appointment)
+        if summary['balance_due'] <= 0:
+            return None
+
+        # Cash collected at reception supersedes an unpaid online checkout.
+        # Lock and void those attempts so a later webhook cannot record the
+        # same balance a second time.
+        pending_attempts = Payment.objects.select_for_update().filter(
+            pay_kind=PaymentKind.BALANCE,
+            pay_status=PaymentStatus.PENDING,
+            pay_metadata__appointment_id=str(appointment.apt_id),
+        )
+        for pending in pending_attempts:
+            pending.pay_status = PaymentStatus.VOID
+            pending.pay_failure_reason = 'Replaced by cash payment at reception.'
+            pending.save(update_fields=[
+                'pay_status', 'pay_failure_reason', 'pay_updated_at',
+            ])
+            if cls._record_event(pending, PaymentEventType.VOID, {'channel': 'counter_balance'}):
+                cls._notify_owner(pending, PaymentEventType.VOID)
+            cls._audit(
+                action=AuditAction.PAYMENT_CANCELLED,
+                payment=pending,
+                user_id=actor_user_id,
+                description=(
+                    f'Balance checkout {pending.pay_reference} voided because '
+                    'reception recorded cash'
+                ),
+                new_values={'pay_status': PaymentStatus.VOID},
+                ip_address=ip_address,
+            )
+
+        # Re-read after acquiring pending-payment locks. A gateway callback may
+        # have settled just before reception acquired its lock; in that case
+        # return the online receipt instead of also recording cash.
+        summary = cls.balance_summary(appointment)
+        existing_paid = (
+            Payment.objects
+            .filter(
+                pay_kind=PaymentKind.BALANCE,
+                pay_status=PaymentStatus.PAID,
+                pay_metadata__appointment_id=str(appointment.apt_id),
+            )
+            .order_by('-pay_created_at')
+            .first()
+        )
+        if existing_paid is not None:
+            return existing_paid
         if summary['balance_due'] <= 0:
             return None
 
@@ -899,7 +1143,7 @@ class PaymentService:
             payment=payment,
             user_id=actor_user_id,
             description=(
-                f'Balance payment {payment.pay_reference} collected at check-in'
+                f'Balance payment {payment.pay_reference} collected at reception'
             ),
             new_values={'pay_status': payment.pay_status},
             ip_address=ip_address,
@@ -978,7 +1222,10 @@ class PaymentService:
             ])
             if cls._record_event(payment, event, {'outcome': outcome}):
                 cls._notify_owner(payment, event)
-                if event == PaymentEventType.PAID:
+                if (
+                    event == PaymentEventType.PAID
+                    and payment.pay_kind == PaymentKind.DOWN_PAYMENT
+                ):
                     cls._on_follow_up_paid(payment)
             cls._audit(
                 action=action,
@@ -1000,8 +1247,8 @@ class PaymentService:
     ):
         """Refund every paid fee for a cancelled appointment.
 
-        A visit can hold the owner's linked down/full payment plus a balance
-        collected at check-in. Only PAID rows are touched, so retries and
+        A visit can hold the owner's linked down/full payment plus an online or
+        counter balance. Only PAID rows are touched, so retries and
         double cancellations are harmless.
         """
         payments = list(
@@ -1165,7 +1412,10 @@ class PaymentService:
             {'event': event_type, 'payload': payload or {}},
         ):
             cls._notify_owner(payment, event_type_map[target_status])
-            if target_status == PaymentStatus.PAID:
+            if (
+                target_status == PaymentStatus.PAID
+                and payment.pay_kind == PaymentKind.DOWN_PAYMENT
+            ):
                 cls._on_follow_up_paid(payment)
         return payment
 
@@ -1177,6 +1427,8 @@ class PaymentService:
         the payment stays recorded for manual reconciliation. A failure here
         must never roll back the payment itself.
         """
+        if payment.pay_kind != PaymentKind.DOWN_PAYMENT:
+            return
         appointment_id = (payment.pay_metadata or {}).get('appointment_id')
         if not appointment_id:
             return
@@ -1333,7 +1585,9 @@ class PaymentService:
         if ntf_type is None:
             return
 
-        is_follow_up = bool((payment.pay_metadata or {}).get('appointment_id'))
+        is_follow_up = (
+            (payment.pay_metadata or {}).get('booking_channel') == 'owner_follow_up'
+        )
         visit_label = 'follow-up' if is_follow_up else 'consultation'
         if event_type == PaymentEventType.PAID:
             title = 'Payment received'

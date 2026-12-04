@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAuth } from '../../auth/context/AuthContext'
 import {
   useAppointments,
+  useRecordBalanceCash,
   useUpdateAppointmentStatus,
 } from '../hooks/useAppointments'
 import { useDashboardStats } from '../hooks/useDashboardStats'
@@ -19,6 +20,7 @@ vi.mock('../hooks/useUpcomingAppointments', () => ({
 vi.mock('../hooks/useAppointments', () => ({
   useAppointments: vi.fn(),
   useUpdateAppointmentStatus: vi.fn(),
+  useRecordBalanceCash: vi.fn(),
 }))
 
 const emptyList = {
@@ -86,6 +88,10 @@ describe('DashboardPage', () => {
       mutate: vi.fn(),
       isPending: false,
     } as unknown as ReturnType<typeof useUpdateAppointmentStatus>)
+    vi.mocked(useRecordBalanceCash).mockReturnValue({
+      mutate: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useRecordBalanceCash>)
   })
 
   it('shows all-upcoming counts on the To confirm card', () => {

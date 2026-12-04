@@ -158,6 +158,7 @@ export function NeedsAttentionPanel() {
                     aptId={apt.apt_id}
                     status={apt.apt_status}
                     scheduledAt={apt.apt_scheduled_at}
+                    payment={apt.payment}
                   />
                 </div>
               ))}
@@ -194,6 +195,7 @@ export function NeedsAttentionPanel() {
                     aptId={apt.apt_id}
                     status={apt.apt_status}
                     scheduledAt={apt.apt_scheduled_at}
+                    payment={apt.payment}
                     allowNoShow
                   />
                 </div>

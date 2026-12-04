@@ -259,10 +259,11 @@ class ReceptionistAppointmentListSerializer(AppointmentListSerializer):
 
     has_open_request = serializers.SerializerMethodField()
     vet_request = serializers.SerializerMethodField()
+    payment = serializers.SerializerMethodField()
 
     class Meta(AppointmentListSerializer.Meta):
         fields = AppointmentListSerializer.Meta.fields + [
-            'has_open_request', 'vet_request',
+            'has_open_request', 'vet_request', 'payment',
         ]
 
     def get_has_open_request(self, obj):
@@ -270,6 +271,9 @@ class ReceptionistAppointmentListSerializer(AppointmentListSerializer):
 
     def get_vet_request(self, obj):
         return _vet_request_block(obj)
+
+    def get_payment(self, obj):
+        return _payment_block(obj)
 
 
 class AppointmentDetailSerializer(serializers.ModelSerializer):

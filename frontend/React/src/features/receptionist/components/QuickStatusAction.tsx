@@ -1,14 +1,10 @@
 import { useState } from 'react'
 
 import { Modal } from '../../../components/ui/Modal'
-import type { PaymentMethod } from '../../payments/types/payment.types'
 import { CheckInPaymentModal } from './CheckInPaymentModal'
-import {
-  CLINIC_TIME_ZONE,
-  formatDateLong,
-  isFutureClinicDay,
-} from '../../../utils/format'
-import { useUpdateAppointmentStatus } from '../hooks/useAppointments'
+import { RecordBalanceCashModal } from './RecordBalanceCashModal'
+import { isFutureClinicDay } from '../../../utils/format'
+import { useRecordBalanceCash, useUpdateAppointmentStatus } from '../hooks/useAppointments'
 import type { AppointmentStatus } from '../types/receptionist.types'
 
 // Mirrors NO_SHOW_GRACE_MINUTES in backend appointments/services.py.
@@ -27,6 +23,12 @@ interface QuickStatusActionProps {
   aptId: string
   status: AppointmentStatus
   scheduledAt: string
+  payment?: {
+    status: string
+    kind: string
+    balance_due: number
+    balance_paid: boolean
+  } | null
   /** Past-due and queue rows offer No-show; regular list rows keep it on the detail page. */
   allowNoShow?: boolean
   /** The appointments list hides Check-in; the dashboard queue and detail page keep it. */
@@ -42,12 +44,15 @@ export function QuickStatusAction({
   aptId,
   status,
   scheduledAt,
+  payment,
   allowNoShow = false,
   allowCheckIn = true,
 }: QuickStatusActionProps) {
   const updateStatus = useUpdateAppointmentStatus()
+  const recordCash = useRecordBalanceCash()
   const [showNoShowModal, setShowNoShowModal] = useState(false)
   const [showCheckInModal, setShowCheckInModal] = useState(false)
+  const [showCashModal, setShowCashModal] = useState(false)
   // Client clock for past-due action gating; captured once on mount because
   // impure time reads are not allowed during render. Backend remains
   // authoritative — stale client time can only over/under-gate, never bypass.
@@ -56,28 +61,38 @@ export function QuickStatusAction({
   const scheduledMs = new Date(scheduledAt).getTime()
   const isPast = scheduledMs < nowMs
   const pastBeyondGrace = isPast && nowMs - scheduledMs > GRACE_PERIOD_MINUTES * 60_000
-  // Backend enforces this; the button only pre-gates until the appointment's
-  // clinic-local date arrives.
+  // Backend enforces both date and grace-window eligibility.
   const checkInTooEarly = isFutureClinicDay(scheduledAt, nowMs)
   const busy = updateStatus.isPending
 
   const canConfirm = status === 'PENDING' && !isPast
-  const canCheckIn = allowCheckIn && status === 'CONFIRMED' && !pastBeyondGrace
+  const checkInWindowOpen = !checkInTooEarly && !pastBeyondGrace
+  const canRecordCash =
+    allowCheckIn &&
+    status === 'CONFIRMED' &&
+    checkInWindowOpen &&
+    payment?.status === 'PAID' &&
+    payment.kind === 'DOWN_PAYMENT' &&
+    !payment.balance_paid &&
+    Number(payment.balance_due) > 0
+  const canCheckIn =
+    allowCheckIn &&
+    status === 'CONFIRMED' &&
+    checkInWindowOpen &&
+    (!payment || payment.balance_paid || Number(payment.balance_due) <= 0)
   const canNoShow = allowNoShow && status === 'CONFIRMED'
 
-  function handleCheckIn(method: PaymentMethod) {
+  function handleCheckIn() {
     updateStatus.mutate(
       {
         aptId,
         status: 'CHECKED_IN',
-        balanceConfirmed: true,
-        balanceMethod: method,
       },
       { onSuccess: () => setShowCheckInModal(false) },
     )
   }
 
-  if (!canConfirm && !canCheckIn && !canNoShow) return null
+  if (!canConfirm && !canCheckIn && !canRecordCash && !canNoShow) return null
 
   return (
     <div className="flex items-center justify-end gap-2">
@@ -94,16 +109,21 @@ export function QuickStatusAction({
       {canCheckIn && (
         <button
           type="button"
-          disabled={busy || checkInTooEarly}
-          title={
-            checkInTooEarly
-              ? `Check-in opens on ${formatDateLong(scheduledAt, CLINIC_TIME_ZONE)}`
-              : undefined
-          }
+          disabled={busy}
           onClick={() => setShowCheckInModal(true)}
           className={CHECK_IN_CLASS}
         >
           Check in
+        </button>
+      )}
+      {canRecordCash && (
+        <button
+          type="button"
+          disabled={recordCash.isPending}
+          onClick={() => setShowCashModal(true)}
+          className="rounded-lg border border-emerald-300 px-3 py-1.5 text-sm font-semibold text-emerald-700 transition hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-700 dark:text-emerald-400 dark:hover:bg-emerald-900/20"
+        >
+          Paid using Cash
         </button>
       )}
       {canNoShow && (
@@ -152,6 +172,17 @@ export function QuickStatusAction({
         onClose={() => setShowCheckInModal(false)}
         onConfirm={handleCheckIn}
         isPending={busy}
+      />
+      <RecordBalanceCashModal
+        open={showCashModal}
+        onClose={() => setShowCashModal(false)}
+        onConfirm={() =>
+          recordCash.mutate(aptId, {
+            onSuccess: () => setShowCashModal(false),
+          })
+        }
+        isPending={recordCash.isPending}
+        amount={payment?.balance_due}
       />
     </div>
   )

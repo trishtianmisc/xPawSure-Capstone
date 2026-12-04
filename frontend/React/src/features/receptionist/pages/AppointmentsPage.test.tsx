@@ -11,6 +11,7 @@ vi.mock('../hooks/useAppointments', () => ({
     mutate: vi.fn(),
     isPending: false,
   })),
+  useRecordBalanceCash: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
 }))
 vi.mock('../hooks/useAvailableSlots', () => ({
   useVetScheduleList: vi.fn(() => ({

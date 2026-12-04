@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { pickAppointmentPayment } from '../lib/pickAppointmentPayment.ts'
+import {
+  pickAppointmentBalancePayment,
+  pickAppointmentPayment,
+} from '../lib/pickAppointmentPayment.ts'
 import type { Payment } from '../types/index.ts'
 
 function payment(overrides: Partial<Payment> = {}): Payment {
@@ -110,5 +113,35 @@ describe('pickAppointmentPayment', () => {
 
   it('returns null for an empty list', () => {
     assert.equal(pickAppointmentPayment([]), null)
+  })
+})
+
+describe('pickAppointmentBalancePayment', () => {
+  it('keeps the balance receipt separate and treats only PAID as settled', () => {
+    const pending = payment({
+      pay_id: 'balance-pending',
+      kind: 'BALANCE',
+      status: 'PENDING',
+      amount: 210,
+    })
+    const down = payment({ pay_id: 'down', kind: 'DOWN_PAYMENT', status: 'PAID' })
+
+    assert.equal(pickAppointmentBalancePayment([down, pending])?.pay_id, 'balance-pending')
+    assert.equal(pickAppointmentBalancePayment([down]), null)
+  })
+
+  it('prefers the settled balance receipt over pending retries', () => {
+    const paid = payment({
+      pay_id: 'balance-paid',
+      kind: 'BALANCE',
+      status: 'PAID',
+    })
+    const pending = payment({
+      pay_id: 'balance-pending',
+      kind: 'BALANCE',
+      status: 'PENDING',
+    })
+
+    assert.equal(pickAppointmentBalancePayment([pending, paid])?.pay_id, 'balance-paid')
   })
 })

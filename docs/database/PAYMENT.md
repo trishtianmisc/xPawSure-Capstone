@@ -16,9 +16,11 @@
 The Payment module collects the clinic's consultation fee.
 
 Owners pay a **50% down payment** online when booking or confirming a
-follow-up. The remaining 50% is collected by the receptionist at check-in and
-recorded as a separate `BALANCE` payment. Counter (staff) payments remain a
-single `FULL` payment.
+follow-up. They may optionally pay the remaining 50% online from appointment
+details before check-in. Otherwise, reception records the balance as a separate
+`BALANCE` payment (cash can be recorded when check-in opens). Check-in is a
+separate action and is allowed only after the balance is paid. Counter (staff)
+payments remain a single `FULL` payment.
 
 For a new booking, an Owner (mobile) creates a *checkout* for a chosen slot.
 When the payment reaches `PAID` it is attached to exactly one appointment;
@@ -128,7 +130,7 @@ PAY_KIND
 
 - `FULL` - staff/counter payment covering the whole consultation fee
 - `DOWN_PAYMENT` - owner online payment covering 50% of the fee
-- `BALANCE` - remaining 50% recorded by reception at check-in
+- `BALANCE` - remaining 50% paid online by the owner or recorded by reception
 
 PAY_METHOD
 
@@ -213,8 +215,8 @@ failed booking never consumes the payment.
 for a `FOLLOW_UP` already in `CONFIRMATION`.
 
 - The amount is 50% of the clinic's current consultation fee; the client sends
-  only `method` (`GCASH` or `CARD`). The remaining balance is due at the
-  clinic.
+  only `method` (`GCASH` or `CARD`). The owner may optionally pay the remaining
+  balance online before check-in; otherwise reception can record cash.
 - A pending attempt for the same appointment is reused, so a retry does not
   create duplicate rows.
 - The payment is intentionally not linked to `APT_ID` until it is `PAID`.
@@ -232,26 +234,30 @@ for a `FOLLOW_UP` already in `CONFIRMATION`.
 
 ---
 
-# Check-In Balance
+# Remaining Balance and Check-In
+
+An owner with a paid `DOWN_PAYMENT` may start or resume an online checkout for
+the remaining amount from the appointment detail screen. The backend calculates
+the amount; only provider-confirmed `PAID` status clears the balance. Pending
+checkout attempts do not count as paid. Balance payment rows are separate from
+the down-payment receipt and are linked by `PAY_METADATA.appointment_id`.
+
+Reception may record cash once the appointment is within its check-in window
+(clinic-local appointment date through the no-show grace period). Recording
+cash creates a `PAID` `BALANCE` row but does not change the appointment status.
 
 When a receptionist checks a patient in, the API checks the appointment's
 payment position:
 
 - A `FULL` payment or a settled balance means `balance_due = 0`; check-in
   proceeds normally.
-- An owner `DOWN_PAYMENT` leaves `balance_due = fee - down_payment`. The
-  receptionist must confirm the balance was collected and choose
-  `CASH`, `GCASH`, or `CARD`; otherwise check-in is rejected.
-- When the balance is recorded, a second `PAID` payment row is written with
-  `PAY_KIND = BALANCE`, `PAY_PROVIDER = CASH`, and the chosen
-  `PAY_METHOD`. `APT_ID` stays `NULL` because it is one-to-one; the row is
-  linked through `PAY_METADATA.appointment_id`.
+- An owner `DOWN_PAYMENT` leaves `balance_due = fee - down_payment`. Check-in is
+  rejected until a settled online balance or staff-recorded balance row exists.
 
-The check-in PATCH accepts `balance_confirmed` (bool) and `balance_method`.
-The balance row and the status transition are written in one transaction, so
-money is never recorded without the patient being checked in. Recording is
-idempotent: a second check-in returns the existing balance row rather than
-charging twice.
+`POST /api/owner/appointments/{id}/balance-checkout/` creates/resumes an owner
+online checkout. `POST /api/appointments/{id}/balance/cash/` records cash for
+reception. Both are idempotent for an already settled balance. Check-in only
+transitions the appointment; it never records a payment.
 
 `GET /api/appointments/{id}/` exposes the position as
 `payment.kind/fee_total/down_payment/balance_due/balance_paid`. The payment
@@ -272,6 +278,7 @@ The owner app never sees clinic-wide data:
 | `GET /api/owner/clinics/` | Clinic list with `consultation_fee`, so the booking wizard can show the amount before checkout |
 | `POST /api/payments/checkout/` | Create the 50% down payment for a new booking (`GCASH`/`CARD` only, `screening_id` required) |
 | `POST /api/owner/appointments/{id}/checkout/` | Start or resume the 50% down payment for a scheduled follow-up |
+| `POST /api/owner/appointments/{id}/balance-checkout/` | Optional online payment of the remaining balance for a scheduled appointment |
 | `GET /api/payments/{id}/` | Poll one payment until it settles |
 | `GET /api/owner/payments/` | Own receipts; `?status=PENDING` finds an abandoned checkout to resume, and `?appointment={id}` includes pending follow-up attempts |
 | `POST /api/payments/{id}/cancel/` | Discard an unpaid checkout |
@@ -285,8 +292,8 @@ Refunds are ledger-only: `POST /api/owner/appointments/{id}/cancel/`
 automatically flips every `PAID` payment for the visit to `REFUNDED` when the
 appointment had been rescheduled by the clinic. `PATCH /api/appointments/{id}/`
 does the same when a receptionist cancels, regardless of reschedule. This
-includes both the owner's down/full payment and the balance recorded at
-check-in. Each payment keeps its original receipt; the refund fields and
+includes both the owner's down/full payment and any online or counter balance
+payment. Each payment keeps its original receipt; the refund fields and
 `REFUNDED` event record the reversal. No provider refund API is called, and staff have no manual refund
 endpoint.
 
@@ -412,7 +419,9 @@ Tunnel URLs change on restart, which invalidates sessions created before it.
 4. Only Clinic Admin and Receptionist can read the clinic's payment list.
 5. `CLS_CONSULTATION_FEE = 0` means no payment is required.
 6. Settlement and expiry notify the owner exactly once per transition.
-7. Owners pay 50% online; the balance is recorded only by staff at check-in.
+7. Owners pay 50% online at booking; they may optionally pay the remaining
+   balance online before check-in. Reception may record the balance as cash
+   during the check-in window.
 8. A `BALANCE` row never reuses `APT_ID`; it is linked through metadata.
 9. Check-in is rejected until the receptionist confirms and records the
    remaining balance.

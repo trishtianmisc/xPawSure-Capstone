@@ -13,6 +13,7 @@ import { AppointmentsCard } from './AppointmentsCard'
 vi.mock('../hooks/useAppointments', () => ({
   useAppointments: vi.fn(),
   useUpdateAppointmentStatus: vi.fn(),
+  useRecordBalanceCash: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
 }))
 vi.mock('../hooks/useUpcomingAppointments', () => ({
   useUpcomingAppointments: vi.fn(),

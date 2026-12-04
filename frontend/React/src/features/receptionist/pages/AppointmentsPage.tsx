@@ -325,6 +325,7 @@ export function AppointmentsPage() {
                             aptId={apt.apt_id}
                             status={apt.apt_status}
                             scheduledAt={apt.apt_scheduled_at}
+                            payment={apt.payment}
                             allowCheckIn={false}
                           />
                           <Link

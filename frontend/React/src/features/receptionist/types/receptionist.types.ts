@@ -84,6 +84,7 @@ export interface Appointment {
   apt_created_at: string
   has_open_request?: boolean
   vet_request?: VetRequest | null
+  payment?: AppointmentPaymentSummary | null
 }
 
 /**

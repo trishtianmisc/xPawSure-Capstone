@@ -2,11 +2,12 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { CLINIC_TIME_ZONE } from '../../../utils/format'
-import { useUpdateAppointmentStatus } from '../hooks/useAppointments'
+import { useRecordBalanceCash, useUpdateAppointmentStatus } from '../hooks/useAppointments'
 import { QuickStatusAction } from './QuickStatusAction'
 
 vi.mock('../hooks/useAppointments', () => ({
   useUpdateAppointmentStatus: vi.fn(),
+  useRecordBalanceCash: vi.fn(),
 }))
 
 const FUTURE = new Date(Date.now() + 3_600_000).toISOString()
@@ -33,6 +34,10 @@ describe('QuickStatusAction', () => {
       mutate,
       isPending: false,
     } as unknown as ReturnType<typeof useUpdateAppointmentStatus>)
+    vi.mocked(useRecordBalanceCash).mockReturnValue({
+      mutate: vi.fn(),
+      isPending: false,
+    } as unknown as ReturnType<typeof useRecordBalanceCash>)
   })
 
   it('offers Confirm for a future PENDING appointment', () => {
@@ -58,45 +63,38 @@ describe('QuickStatusAction', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check in' }))
     expect(mutate).not.toHaveBeenCalled()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Yes, paid in full' }))
-    fireEvent.click(screen.getByLabelText('Cash'))
-    fireEvent.click(screen.getByRole('button', { name: 'Check in patient' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Check In' }))
 
     expect(mutate).toHaveBeenCalledWith(
       {
         aptId: 'apt-2',
         status: 'CHECKED_IN',
-        balanceConfirmed: true,
-        balanceMethod: 'CASH',
       },
       expect.objectContaining({ onSuccess: expect.any(Function) }),
     )
   })
 
-  it('does not check in until the balance is confirmed', () => {
+  it('hides check-in while a balance is still due', () => {
     render(
-      <QuickStatusAction aptId="apt-2" status="CONFIRMED" scheduledAt={TODAY_LATE} />,
+      <QuickStatusAction
+        aptId="apt-2"
+        status="CONFIRMED"
+        scheduledAt={TODAY_LATE}
+        payment={{ status: 'PAID', kind: 'DOWN_PAYMENT', balance_due: 250, balance_paid: false }}
+      />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Check in' }))
-    fireEvent.click(screen.getByRole('button', { name: 'No, not yet' }))
-
+    expect(screen.queryByRole('button', { name: 'Check in' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Paid using Cash' })).toBeInTheDocument()
     expect(mutate).not.toHaveBeenCalled()
   })
 
-  it('disables Check in before the appointment date', () => {
+  it('hides check-in before the appointment date', () => {
     render(
       <QuickStatusAction aptId="apt-2" status="CONFIRMED" scheduledAt={TOMORROW} />,
     )
 
-    const button = screen.getByRole('button', { name: 'Check in' })
-    expect(button).toBeDisabled()
-    expect(button).toHaveAttribute(
-      'title',
-      expect.stringContaining('Check-in opens on'),
-    )
-
-    fireEvent.click(button)
+    expect(screen.queryByRole('button', { name: 'Check in' })).toBeNull()
     expect(mutate).not.toHaveBeenCalled()
   })
 

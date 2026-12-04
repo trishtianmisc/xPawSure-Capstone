@@ -587,6 +587,136 @@ class OwnerBookingGateTests(PaymentTestBase):
         self.assertIsNone(payment.apt_id)
 
 
+@override_settings(PAYMENT_MODE='mock')
+class AppointmentBalancePaymentTests(OwnerBookingBase):
+
+    def setUp(self):
+        super().setUp()
+        ClinicSettings.objects.filter(cln_id=self.clinic).update(
+            cls_consultation_fee=FEE,
+        )
+        scheduled_at = timezone.now().astimezone(MNL) - timedelta(minutes=10)
+        self.appointment = Appointment.objects.create(
+            pet_id=self.pet,
+            cln_id=self.clinic,
+            stf_id=self.vet,
+            apt_type='CONSULTATION',
+            apt_status=AppointmentStatus.CONFIRMED,
+            apt_scheduled_at=scheduled_at,
+            apt_created_by=self.owner_user,
+        )
+        self.down_payment = Payment.objects.create(
+            pay_reference=f'XPS-TEST-{uuid.uuid4().hex[:12]}',
+            cln_id=self.clinic,
+            own_id=self.owner,
+            apt_id=self.appointment,
+            pay_amount=Decimal('250.00'),
+            pay_kind=PaymentKind.DOWN_PAYMENT,
+            pay_currency='PHP',
+            pay_method=PaymentMethod.GCASH,
+            pay_status=PaymentStatus.PAID,
+            pay_provider=PaymentProvider.MOCK,
+            pay_paid_at=timezone.now(),
+            pay_metadata={
+                'fee_total': '500.00',
+                'down_payment': '250.00',
+                'balance_due': '250.00',
+            },
+        )
+
+    def _balance_checkout(self):
+        return self.client.post(
+            f'/api/owner/appointments/{self.appointment.apt_id}/balance-checkout/',
+            {'method': 'GCASH'},
+            format='json',
+            **self._auth(OWNER_EMAIL),
+        )
+
+    def _confirm_balance(self, payment):
+        token = parse_qs(urlparse(payment.pay_checkout_url).query)['token'][0]
+        return self.client.post(
+            f'/api/payments/mock/{payment.pay_reference}/confirm/',
+            {'token': token, 'outcome': 'success'},
+            format='json',
+        )
+
+    def _check_in(self):
+        return self.client.patch(
+            f'/api/appointments/{self.appointment.apt_id}/',
+            data=json.dumps({'apt_status': 'CHECKED_IN'}),
+            content_type='application/json',
+            **self._auth(RECEPTIONIST_EMAIL),
+        )
+
+    def test_pending_online_balance_does_not_clear_check_in_gate(self):
+        checkout = self._balance_checkout()
+
+        self.assertEqual(checkout.status_code, status.HTTP_201_CREATED, checkout.data)
+        self.assertEqual(checkout.data['kind'], PaymentKind.BALANCE)
+        self.assertEqual(checkout.data['status'], PaymentStatus.PENDING)
+        self.assertEqual(checkout.data['amount'], 250.0)
+        self.assertEqual(
+            PaymentService.balance_summary(self.appointment)['balance_due'],
+            Decimal('250.00'),
+        )
+        self.assertEqual(self._check_in().status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_settled_online_balance_allows_check_in_and_keeps_separate_receipt(self):
+        checkout = self._balance_checkout()
+        online_balance = Payment.objects.get(pay_id=checkout.data['pay_id'])
+
+        settled = self._confirm_balance(online_balance)
+
+        self.assertEqual(settled.status_code, status.HTTP_200_OK, settled.data)
+        self.assertEqual(settled.data['status'], PaymentStatus.PAID)
+        self.assertEqual(settled.data['kind'], PaymentKind.BALANCE)
+        self.assertEqual(
+            PaymentService.balance_summary(self.appointment)['balance_due'],
+            Decimal('0.00'),
+        )
+        checked_in = self._check_in()
+        self.assertEqual(checked_in.status_code, status.HTTP_200_OK, checked_in.data)
+        self.assertEqual(checked_in.data['apt_status'], AppointmentStatus.CHECKED_IN)
+        self.assertEqual(Payment.objects.filter(apt_id=self.appointment).count(), 1)
+
+    def test_receptionist_cash_records_balance_without_checking_in_and_voids_checkout(self):
+        checkout = self._balance_checkout()
+        online_balance = Payment.objects.get(pay_id=checkout.data['pay_id'])
+
+        recorded = self.client.post(
+            f'/api/appointments/{self.appointment.apt_id}/balance/cash/',
+            {},
+            format='json',
+            **self._auth(RECEPTIONIST_EMAIL),
+        )
+
+        self.assertEqual(recorded.status_code, status.HTTP_200_OK, recorded.data)
+        self.assertEqual(recorded.data['kind'], PaymentKind.BALANCE)
+        self.assertEqual(recorded.data['status'], PaymentStatus.PAID)
+        self.assertEqual(recorded.data['method'], PaymentMethod.CASH)
+        repeated = self.client.post(
+            f'/api/appointments/{self.appointment.apt_id}/balance/cash/',
+            {},
+            format='json',
+            **self._auth(RECEPTIONIST_EMAIL),
+        )
+        self.assertEqual(repeated.status_code, status.HTTP_200_OK, repeated.data)
+        self.assertEqual(repeated.data['pay_id'], recorded.data['pay_id'])
+        self.assertEqual(
+            Payment.objects.filter(
+                pay_kind=PaymentKind.BALANCE,
+                pay_status=PaymentStatus.PAID,
+                pay_metadata__appointment_id=str(self.appointment.apt_id),
+            ).count(),
+            1,
+        )
+        online_balance.refresh_from_db()
+        self.assertEqual(online_balance.pay_status, PaymentStatus.VOID)
+        self.appointment.refresh_from_db()
+        self.assertEqual(self.appointment.apt_status, AppointmentStatus.CONFIRMED)
+        self.assertEqual(self._check_in().status_code, status.HTTP_200_OK)
+
+
 class DownPaymentCheckInTests(OwnerBookingGateTests):
 
     def _patch_status(self, apt_id, status, **extra):
@@ -627,7 +757,7 @@ class DownPaymentCheckInTests(OwnerBookingGateTests):
         appointment.save(update_fields=['apt_scheduled_at'])
         return appointment, down_payment
 
-    def test_check_in_requires_balance_confirmation(self):
+    def test_check_in_requires_balance_to_be_recorded_separately(self):
         appointment, _ = self._down_paid_appointment()
 
         response = self._patch_status(appointment.apt_id, 'CHECKED_IN')
@@ -635,7 +765,7 @@ class DownPaymentCheckInTests(OwnerBookingGateTests):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(
             response.data['detail'],
-            'Confirm the remaining balance was paid before checking in.',
+            'Record the remaining balance payment before checking in.',
         )
         appointment.refresh_from_db()
         self.assertEqual(appointment.apt_status, AppointmentStatus.CONFIRMED)
@@ -643,43 +773,19 @@ class DownPaymentCheckInTests(OwnerBookingGateTests):
             Payment.objects.filter(pay_kind=PaymentKind.BALANCE).exists(),
         )
 
-    def test_check_in_requires_the_balance_method(self):
-        appointment, _ = self._down_paid_appointment()
-
-        response = self._patch_status(
-            appointment.apt_id, 'CHECKED_IN', balance_confirmed=True,
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(
-            response.data['detail'], 'Choose how the remaining balance was paid.',
-        )
-
-    def test_check_in_rejects_an_unsupported_balance_method(self):
-        appointment, _ = self._down_paid_appointment()
-
-        response = self._patch_status(
-            appointment.apt_id, 'CHECKED_IN',
-            balance_confirmed=True, balance_method='MAYA',
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(
-            response.data['detail'],
-            'This payment method is not available for the balance.',
-        )
-
-    def test_check_in_records_the_balance_and_completes_the_payment(self):
+    def test_receptionist_records_cash_before_check_in(self):
         appointment, down_payment = self._down_paid_appointment()
 
-        response = self._patch_status(
-            appointment.apt_id, 'CHECKED_IN',
-            balance_confirmed=True, balance_method=PaymentMethod.GCASH,
+        response = self.client.post(
+            f'/api/appointments/{appointment.apt_id}/balance/cash/',
+            {},
+            format='json',
+            **self._auth(RECEPTIONIST_EMAIL),
         )
 
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         appointment.refresh_from_db()
-        self.assertEqual(appointment.apt_status, AppointmentStatus.CHECKED_IN)
+        self.assertEqual(appointment.apt_status, AppointmentStatus.CONFIRMED)
 
         balance = Payment.objects.get(
             pay_kind=PaymentKind.BALANCE,
@@ -687,9 +793,14 @@ class DownPaymentCheckInTests(OwnerBookingGateTests):
         )
         self.assertEqual(balance.pay_amount, Decimal('250.00'))
         self.assertEqual(balance.pay_status, PaymentStatus.PAID)
-        self.assertEqual(balance.pay_method, PaymentMethod.GCASH)
+        self.assertEqual(balance.pay_method, PaymentMethod.CASH)
         self.assertEqual(balance.pay_provider, PaymentProvider.CASH)
         self.assertIsNone(balance.apt_id)
+
+        response = self._patch_status(appointment.apt_id, 'CHECKED_IN')
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        appointment.refresh_from_db()
+        self.assertEqual(appointment.apt_status, AppointmentStatus.CHECKED_IN)
 
         payment_block = response.data['payment']
         self.assertEqual(payment_block['kind'], PaymentKind.DOWN_PAYMENT)
@@ -699,12 +810,45 @@ class DownPaymentCheckInTests(OwnerBookingGateTests):
         self.assertTrue(payment_block['balance_paid'])
         self.assertEqual(payment_block['reference_no'], down_payment.pay_reference)
 
+    def test_owner_online_balance_checkout_is_pending_until_provider_settles(self):
+        appointment, _ = self._down_paid_appointment()
+
+        checkout = self.client.post(
+            f'/api/owner/appointments/{appointment.apt_id}/balance-checkout/',
+            {'method': 'GCASH'},
+            format='json',
+            **self._auth(OWNER_EMAIL),
+        )
+
+        self.assertEqual(checkout.status_code, status.HTTP_201_CREATED, checkout.data)
+        self.assertEqual(checkout.data['kind'], PaymentKind.BALANCE)
+        self.assertEqual(checkout.data['status'], PaymentStatus.PENDING)
+        self.assertEqual(checkout.data['amount'], 250.0)
+        self.assertEqual(PaymentService.balance_summary(appointment)['balance_due'], FEE / 2)
+
+        balance = Payment.objects.get(pay_id=checkout.data['pay_id'])
+        settled = self._confirm(
+            balance.pay_reference,
+            self._token_from(balance.pay_checkout_url),
+        )
+        self.assertEqual(settled.status_code, status.HTTP_200_OK, settled.data)
+        self.assertEqual(settled.data['status'], PaymentStatus.PAID)
+        self.assertEqual(
+            PaymentService.balance_summary(appointment)['balance_due'], Decimal('0.00'),
+        )
+        appointment.refresh_from_db()
+        self.assertEqual(appointment.apt_status, AppointmentStatus.CONFIRMED)
+
     def test_cancellation_refunds_both_the_down_payment_and_balance(self):
         appointment, down_payment = self._down_paid_appointment()
-        checked_in = self._patch_status(
-            appointment.apt_id, 'CHECKED_IN',
-            balance_confirmed=True, balance_method=PaymentMethod.CASH,
+        recorded = self.client.post(
+            f'/api/appointments/{appointment.apt_id}/balance/cash/',
+            {},
+            format='json',
+            **self._auth(RECEPTIONIST_EMAIL),
         )
+        self.assertEqual(recorded.status_code, status.HTTP_200_OK, recorded.data)
+        checked_in = self._patch_status(appointment.apt_id, 'CHECKED_IN')
         self.assertEqual(checked_in.status_code, status.HTTP_200_OK, checked_in.data)
         balance = Payment.objects.get(pay_kind=PaymentKind.BALANCE)
 

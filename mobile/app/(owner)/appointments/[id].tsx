@@ -9,8 +9,10 @@ import { useCancelAppointment } from '../../../features/appointment/hooks/useCan
 import { STATUS_PRESENTATION } from '../../../features/appointment/lib/statusPresentation'
 import type { AppointmentStatus } from '../../../features/appointment/types'
 import { FollowUpPaymentCard } from '../../../features/payment/components/FollowUpPaymentCard'
+import { BalancePaymentCard } from '../../../features/payment/components/BalancePaymentCard'
 import { formatMoney } from '../../../features/payment/lib/format'
 import { pickAppointmentPayment } from '../../../features/payment/lib/pickAppointmentPayment'
+import { pickAppointmentBalancePayment } from '../../../features/payment/lib/pickAppointmentPayment'
 import { PAYMENT_PRESENTATION } from '../../../features/payment/lib/presentation'
 import { useAppointmentPayment } from '../../../features/payment/hooks/useAppointmentPayment'
 import { ConfirmDialog } from '../../../src/components/ConfirmDialog'
@@ -159,12 +161,22 @@ export default function AppointmentDetailScreen() {
   const consultation =
     appointment.apt_status === 'COMPLETED' ? appointment.consultation : null
   const payment = paymentsData ? pickAppointmentPayment(paymentsData.results) : null
+  const balancePayment = paymentsData
+    ? pickAppointmentBalancePayment(paymentsData.results)
+    : null
   const paymentPresentation = payment ? PAYMENT_PRESENTATION[payment.status] : null
   // A paid follow-up becomes CONFIRMED, so this card is only for the window
   // between the receptionist scheduling the slot and the owner paying for it.
   const awaitingFollowUpPayment =
     appointment.apt_type === 'FOLLOW_UP' &&
     appointment.apt_status === 'CONFIRMATION'
+  const canPayBalance =
+    payment?.kind === 'DOWN_PAYMENT' &&
+    payment.status === 'PAID' &&
+    payment.balance_due > 0 &&
+    ['PENDING', 'CONFIRMED'].includes(appointment.apt_status)
+  const showBalancePayment = Boolean(balancePayment) || canPayBalance
+  const balanceAmount = balancePayment?.amount ?? payment?.balance_due ?? 0
 
   const weekday = formatDate(appointment.apt_scheduled_at, { weekday: 'short' })
   const dayNumber = manilaDateParts(new Date(appointment.apt_scheduled_at)).day
@@ -499,6 +511,16 @@ export default function AppointmentDetailScreen() {
               <InfoRow icon="information-outline" label="Refund note" value={payment.refund_reason} />
             ) : null}
           </View>
+        ) : null}
+
+        {showBalancePayment ? (
+          <BalancePaymentCard
+            appointmentId={appointment.apt_id}
+            amount={balanceAmount}
+            currency={payment?.currency ?? balancePayment?.currency ?? 'PHP'}
+            payment={balancePayment}
+            canPay={canPayBalance}
+          />
         ) : null}
 
         {/* Document footer */}

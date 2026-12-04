@@ -32,6 +32,18 @@ export async function createFollowUpCheckout(
   return data
 }
 
+/** Start or resume the online checkout for an appointment's remaining balance. */
+export async function createBalanceCheckout(
+  aptId: string,
+  method: OwnerPaymentMethod,
+): Promise<Payment> {
+  const { data } = await http.post(
+    `/owner/appointments/${aptId}/balance-checkout/`,
+    { method },
+  )
+  return data
+}
+
 export async function getPayment(payId: string): Promise<Payment> {
   const { data } = await http.get(`/payments/${payId}/`)
   return data

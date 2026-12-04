@@ -5,6 +5,7 @@ from appointments.views import (
     AppointmentListCreateView,
     AppointmentRequestDeclineView,
     AppointmentRescheduleView,
+    RecordAppointmentBalanceCashView,
     AppointmentVolumeView,
     AvailableSlotsView,
     BulkBlockSlotsView,
@@ -27,6 +28,7 @@ from appointments.views_vet import (
 from appointments.views_owner import (
     OwnerAppointmentCancelView,
     OwnerAppointmentDetailView,
+    OwnerBalanceCheckoutView,
     OwnerAppointmentListCreateView,
     OwnerAppointmentRescheduleApproveView,
     OwnerAvailableSlotsView,
@@ -48,6 +50,7 @@ urlpatterns = [
     path('appointments/', AppointmentListCreateView.as_view(), name='appointment-list-create'),
     path('appointments/volume/', AppointmentVolumeView.as_view(), name='appointment-volume'),
     path('appointments/<uuid:apt_id>/', AppointmentDetailView.as_view(), name='appointment-detail'),
+    path('appointments/<uuid:apt_id>/balance/cash/', RecordAppointmentBalanceCashView.as_view(), name='appointment-balance-cash'),
     path('appointments/<uuid:apt_id>/confirm-follow-up/', ConfirmFollowUpView.as_view(), name='appointment-confirm-follow-up'),
     path('appointments/<uuid:apt_id>/request/decline/', AppointmentRequestDeclineView.as_view(), name='appointment-request-decline'),
     path('appointments/<uuid:apt_id>/reschedule/', AppointmentRescheduleView.as_view(), name='appointment-reschedule'),
@@ -75,6 +78,7 @@ urlpatterns = [
     path('owner/appointments/', OwnerAppointmentListCreateView.as_view(), name='owner-appointment-list-create'),
     path('owner/appointments/<uuid:apt_id>/', OwnerAppointmentDetailView.as_view(), name='owner-appointment-detail'),
     path('owner/appointments/<uuid:apt_id>/checkout/', OwnerFollowUpCheckoutView.as_view(), name='owner-appointment-checkout'),
+    path('owner/appointments/<uuid:apt_id>/balance-checkout/', OwnerBalanceCheckoutView.as_view(), name='owner-appointment-balance-checkout'),
     path('owner/appointments/<uuid:apt_id>/cancel/', OwnerAppointmentCancelView.as_view(), name='owner-appointment-cancel'),
     path('owner/appointments/<uuid:apt_id>/reschedule/approve/', OwnerAppointmentRescheduleApproveView.as_view(), name='owner-appointment-reschedule-approve'),
 ]

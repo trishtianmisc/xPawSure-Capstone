@@ -156,8 +156,8 @@ Receptionists can
 - Cancel appointments; a cancellation automatically refunds every `PAID` fee
   for the visit
 - Check patients in
-- Confirm the remaining balance was paid, record how (cash, GCash, card), and
-  record the balance at check-in
+- Record a remaining-balance payment as cash during the appointment's
+  check-in window, then check the patient in as a separate action
 
 Receptionists may perform these actions only for their own clinic.
 
@@ -239,6 +239,7 @@ Owners may:
   batch, dose, route, and notes remain private
 - View AI screening history
 - Pay the clinic's 50% down payment and then book an appointment
+- Optionally pay the remaining appointment balance online before check-in
 
 Owners cannot:
 
@@ -361,9 +362,11 @@ Payment comes before the appointment when the clinic charges a consultation fee.
 - When the fee is greater than `0`, an owner appointment cannot be booked
   without a `PAID` down payment covering at least 50% of the fee. Staff
   counter bookings are paid in full.
-- Owners pay a 50% down payment online. The remaining 50% is due at the clinic
-  and is recorded by the receptionist when the patient checks in; check-in is
-  blocked until the receptionist confirms and records it.
+- Owners pay a 50% down payment online. They may optionally pay the remaining
+  balance online from appointment details before check-in. Otherwise, reception
+  may record cash during the appointment's check-in window. Recording payment
+  does not check the patient in; check-in is available only after the balance
+  payment is settled or recorded.
 - The balance is recorded as a separate `PAID` `BALANCE` payment linked to the
   visit through metadata, because `APT_ID` is one-to-one.
 - A payment covers exactly one appointment and belongs to exactly one clinic and

@@ -26,3 +26,16 @@ export function pickAppointmentPayment(
 
   return fees[0] ?? null
 }
+
+/** Pick the balance receipt independently of the down/full-fee receipt. */
+export function pickAppointmentBalancePayment(
+  payments: readonly Payment[],
+): Payment | null {
+  const balances = payments.filter((payment) => payment.kind === 'BALANCE')
+  return (
+    balances.find((payment) => payment.status === 'PAID') ??
+    balances.find((payment) => payment.status === 'PENDING') ??
+    balances[0] ??
+    null
+  )
+}

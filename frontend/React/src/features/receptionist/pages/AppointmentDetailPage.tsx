@@ -1,16 +1,19 @@
 import { useState, type ReactNode } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 
-import { useAppointmentDetail, useUpdateAppointmentStatus } from '../hooks/useAppointments'
+import {
+  useAppointmentDetail,
+  useRecordBalanceCash,
+  useUpdateAppointmentStatus,
+} from '../hooks/useAppointments'
 import { PaymentStatusBadge } from '../../payments/components/PaymentStatusBadge'
-import type { PaymentMethod } from '../../payments/types/payment.types'
 import { AppointmentStatusBadge } from '../components/AppointmentStatusBadge'
 import { CheckInPaymentModal } from '../components/CheckInPaymentModal'
+import { RecordBalanceCashModal } from '../components/RecordBalanceCashModal'
 import { DetailLoadError } from '../components/DetailLoadError'
 import { FollowUpReviewCard } from '../components/FollowUpReviewCard'
 import { VetRequestCard } from '../components/VetRequestCard'
 import {
-  CLINIC_TIME_ZONE,
   formatDateLong,
   formatDateTime,
   formatPhone,
@@ -93,10 +96,12 @@ export function AppointmentDetailPage() {
   const navigate = useNavigate()
   const { data: appointment, isLoading, error, refetch, isFetching } = useAppointmentDetail(id ?? '')
   const updateStatus = useUpdateAppointmentStatus()
+  const recordCash = useRecordBalanceCash()
   const [showCancelModal, setShowCancelModal] = useState(false)
   const [cancelReason, setCancelReason] = useState('')
   const [showNoShowModal, setShowNoShowModal] = useState(false)
   const [showCheckInModal, setShowCheckInModal] = useState(false)
+  const [showCashModal, setShowCashModal] = useState(false)
   // Client clock for past-due action gating; captured once on mount because
   // impure time reads are not allowed during render. Backend remains
   // authoritative — stale client time can only over/under-gate, never bypass.
@@ -142,16 +147,20 @@ export function AppointmentDetailPage() {
     updateStatus.mutate({ aptId, status: newStatus })
   }
 
-  function handleCheckIn(method: PaymentMethod) {
+  function handleCheckIn() {
     updateStatus.mutate(
       {
         aptId,
         status: 'CHECKED_IN',
-        balanceConfirmed: true,
-        balanceMethod: method,
       },
       { onSuccess: () => setShowCheckInModal(false) },
     )
+  }
+
+  function handleRecordCash() {
+    recordCash.mutate(aptId, {
+      onSuccess: () => setShowCashModal(false),
+    })
   }
 
   function handleNoShow() {
@@ -177,8 +186,18 @@ export function AppointmentDetailPage() {
   const checkInTooEarly = isFutureClinicDay(appointment.apt_scheduled_at, nowMs)
 
   const canConfirm = appointment.apt_status === 'PENDING' && !isPast
+  const checkInIsOpen = !checkInTooEarly && !pastBeyondGrace
+  const balanceIsPaid =
+    !payment || payment.balance_paid || Number(payment.balance_due) <= 0
   const canCheckIn =
-    appointment.apt_status === 'CONFIRMED' && !pastBeyondGrace
+    appointment.apt_status === 'CONFIRMED' && checkInIsOpen && balanceIsPaid
+  const canRecordCashBalance =
+    appointment.apt_status === 'CONFIRMED' &&
+    checkInIsOpen &&
+    payment?.status === 'PAID' &&
+    payment.kind === 'DOWN_PAYMENT' &&
+    !payment.balance_paid &&
+    Number(payment.balance_due) > 0
   const canComplete =
     appointment.apt_status === 'CHECKED_IN' || appointment.apt_status === 'IN_PROGRESS'
   const canCancel =
@@ -381,7 +400,7 @@ export function AppointmentDetailPage() {
                   {payment?.kind === 'DOWN_PAYMENT' && (
                     <DetailLine label="Balance due">
                       {payment.balance_paid
-                        ? 'Paid at check-in'
+                        ? 'Paid'
                         : `\u20B1${Number(payment.balance_due).toFixed(2)}`}
                     </DetailLine>
                   )}
@@ -466,18 +485,19 @@ export function AppointmentDetailPage() {
             Confirm
           </button>
         )}
+        {canRecordCashBalance && (
+          <button
+            onClick={() => setShowCashModal(true)}
+            disabled={recordCash.isPending}
+            className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+          >
+            Paid using Cash
+          </button>
+        )}
         {canCheckIn && (
           <button
             onClick={() => handleStatusChange('CHECKED_IN')}
-            disabled={updateStatus.isPending || checkInTooEarly}
-            title={
-              checkInTooEarly
-                ? `Check-in opens on ${formatDateLong(
-                  appointment.apt_scheduled_at,
-                  CLINIC_TIME_ZONE,
-                )}`
-                : undefined
-            }
+            disabled={updateStatus.isPending}
             className="rounded-lg bg-amber-700 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
           >
             Check In
@@ -549,6 +569,14 @@ export function AppointmentDetailPage() {
         onConfirm={handleCheckIn}
         isPending={updateStatus.isPending}
         petName={appointment.pet_name}
+      />
+      <RecordBalanceCashModal
+        open={showCashModal}
+        onClose={() => setShowCashModal(false)}
+        onConfirm={handleRecordCash}
+        isPending={recordCash.isPending}
+        petName={appointment.pet_name}
+        amount={payment?.balance_due}
       />
 
       {/* No-Show Confirmation Modal */}
