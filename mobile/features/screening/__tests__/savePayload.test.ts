@@ -114,3 +114,72 @@ describe('buildScreeningSavePayload', () => {
     )
   })
 })
+
+describe('buildScreeningSavePayload multi-image', () => {
+  const multiCtx = {
+    ...ctx,
+    imageUris: ['file:///a.jpg', 'file:///b.jpg', 'file:///c.jpg'],
+    claudeTokens: ['tok-a', 'tok-b', 'tok-c'],
+    imageScores: [
+      [50, 26, 15, 5, 4],
+      [40, 30, 20, 5, 5],
+      [60, 20, 10, 5, 5],
+    ],
+    aggregatedScores: [50, 26, 15, 5, 4],
+    imageCount: 4,
+    validImageCount: 3,
+  }
+
+  it('adds the multi-image fields when 2+ photos are analyzed', () => {
+    const payload = buildScreeningSavePayload(top, multiCtx)
+    assert.deepEqual(payload.image_uris, ['file:///a.jpg', 'file:///b.jpg', 'file:///c.jpg'])
+    assert.deepEqual(payload.claude_tokens, ['tok-a', 'tok-b', 'tok-c'])
+    assert.equal(payload.image_scores?.length, 3)
+    assert.deepEqual(payload.aggregated_scores, [50, 26, 15, 5, 4])
+    assert.equal(payload.image_count, 4)
+    assert.equal(payload.valid_image_count, 3)
+    // Cover fields stay aligned with the first analyzed photo.
+    assert.equal(payload.image_uri, 'file:///photo.jpg')
+    assert.equal(payload.claude_token, 'tok-abc')
+  })
+
+  it('keeps the legacy payload shape for single-photo sessions', () => {
+    const payload = buildScreeningSavePayload(top, {
+      ...ctx,
+      imageUris: ['file:///photo.jpg'],
+      claudeTokens: ['tok-abc'],
+      imageScores: [[50, 26, 15, 5, 4]],
+      aggregatedScores: [50, 26, 15, 5, 4],
+      imageCount: 1,
+      validImageCount: 1,
+    })
+    assert.equal('image_uris' in payload, false)
+    assert.equal('claude_tokens' in payload, false)
+    assert.equal('image_scores' in payload, false)
+    assert.equal('aggregated_scores' in payload, false)
+    assert.equal('image_count' in payload, false)
+    assert.equal('valid_image_count' in payload, false)
+  })
+
+  it('defaults counts to the analyzed-photo count when omitted', () => {
+    const payload = buildScreeningSavePayload(top, {
+      petId: 'pet-1',
+      imageUris: ['file:///a.jpg', 'file:///b.jpg', 'file:///c.jpg'],
+    })
+    assert.equal(payload.image_count, 3)
+    assert.equal(payload.valid_image_count, 3)
+    assert.deepEqual(payload.claude_tokens, [])
+    assert.deepEqual(payload.image_scores, [])
+    assert.equal(payload.aggregated_scores, undefined)
+  })
+
+  it('never lets multi-image fields alter prediction or confidence', () => {
+    const baseline = buildScreeningSavePayload(top, ctx)
+    const multi = buildScreeningSavePayload(top, multiCtx)
+    assert.equal(multi.prediction, baseline.prediction)
+    assert.equal(multi.confidence, baseline.confidence)
+    assert.equal(multi.source, baseline.source)
+    assert.equal(multi.pet_id, baseline.pet_id)
+    assert.equal(multi.model_version, baseline.model_version)
+  })
+})

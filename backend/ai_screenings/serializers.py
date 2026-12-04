@@ -1,9 +1,13 @@
 from rest_framework import serializers
 
 from ai_screenings.comparison import default_cross_summary
-from ai_screenings.models import AiScreening, AiScreeningImage, Disease, ScreeningSource
+from ai_screenings.models import AiScreening, Disease, ScreeningSource
 from ai_screenings.services import ScreeningService
 from appointments.models import AppointmentStatus
+
+# The on-device classifier emits one score per disease class; the mobile
+# aggregation module averages complete vectors of this length.
+SCORE_CLASS_COUNT = 5
 
 
 def _absolute_url(request, url):
@@ -42,6 +46,7 @@ class ScreeningSerializer(serializers.ModelSerializer):
     disease_code = serializers.CharField(source='dis_id.dis_code', read_only=True)
     pet_name = serializers.CharField(source='pet_id.pet_name', read_only=True)
     image = serializers.SerializerMethodField()
+    images = serializers.SerializerMethodField()
     claude = serializers.SerializerMethodField()
     cross_analysis = serializers.SerializerMethodField()
     is_booked = serializers.SerializerMethodField()
@@ -51,6 +56,13 @@ class ScreeningSerializer(serializers.ModelSerializer):
     symptom_answers = serializers.JSONField(
         source='ais_symptom_answers', read_only=True, allow_null=True,
     )
+    # Consolidated multi-image aggregation (percent, class order) and the
+    # photo-session counts. Null for legacy single-image screenings.
+    aggregated_scores = serializers.JSONField(
+        source='ais_aggregated_scores', read_only=True, allow_null=True,
+    )
+    image_count = serializers.IntegerField(source='ais_image_count', read_only=True)
+    valid_image_count = serializers.IntegerField(source='ais_valid_image_count', read_only=True)
 
     class Meta:
         model = AiScreening
@@ -58,8 +70,9 @@ class ScreeningSerializer(serializers.ModelSerializer):
             'ais_id', 'pet_id', 'pet_name', 'disease', 'disease_code',
             'ais_confidence', 'ais_model_version', 'ais_inference_time_ms',
             'ais_device', 'ais_status', 'ais_source', 'ais_is_correct',
-            'ais_created_at', 'image', 'claude', 'cross_analysis', 'is_booked',
-            'is_consulted', 'symptom_answers', 'linked_consultations',
+            'ais_created_at', 'image', 'images', 'claude', 'cross_analysis',
+            'is_booked', 'is_consulted', 'symptom_answers', 'linked_consultations',
+            'aggregated_scores', 'image_count', 'valid_image_count',
         ]
         read_only_fields = fields
 
@@ -102,9 +115,8 @@ class ScreeningSerializer(serializers.ModelSerializer):
         ).exists()
 
     def get_image(self, obj):
-        try:
-            image = obj.image
-        except AiScreeningImage.DoesNotExist:
+        image = obj.images.first()
+        if image is None:
             return None
         request = self.context.get('request')
         return {
@@ -114,6 +126,21 @@ class ScreeningSerializer(serializers.ModelSerializer):
             'sha256': image.asi_sha256,
             'created_at': image.asi_created_at,
         }
+
+    def get_images(self, obj):
+        """Every stored photo of the session, cover first (asi_order)."""
+        request = self.context.get('request')
+        return [
+            {
+                'url': _absolute_url(request, stored.asi_url),
+                'content_type': stored.asi_content_type,
+                'size_bytes': stored.asi_size_bytes,
+                'sha256': stored.asi_sha256,
+                'created_at': stored.asi_created_at,
+                'scores': stored.asi_scores,
+            }
+            for stored in obj.images.all()
+        ]
 
     def get_claude(self, obj):
         return {
@@ -162,9 +189,8 @@ class ScreeningSummarySerializer(serializers.ModelSerializer):
         read_only_fields = fields
 
     def get_image_url(self, obj):
-        try:
-            image = obj.image
-        except AiScreeningImage.DoesNotExist:
+        image = obj.images.first()
+        if image is None:
             return None
         return _absolute_url(self.context.get('request'), image.asi_url)
 
@@ -194,6 +220,7 @@ class ClinicAdminScreeningSummarySerializer(serializers.ModelSerializer):
 class CreateScreeningSerializer(serializers.Serializer):
     MAX_SYMPTOM_ROWS = 12
     MAX_SYMPTOM_TEXT_LENGTH = 300
+    MAX_IMAGES = 5
 
     pet_id = serializers.UUIDField()
     source = serializers.ChoiceField(choices=ScreeningSource.choices, default=ScreeningSource.DEVICE)
@@ -206,6 +233,18 @@ class CreateScreeningSerializer(serializers.Serializer):
     # Supplementary questionnaire rows (display-ready question/answer text).
     # Multipart uploads send this as a JSON string; DRF's JSONField parses it.
     symptom_answers = serializers.JSONField(required=False, allow_null=True, default=None)
+
+    # Multi-image session metadata (multipart JSON strings). One token and
+    # one score vector per uploaded photo, plus the consolidated aggregates.
+    claude_tokens = serializers.JSONField(required=False, allow_null=True, default=None)
+    image_scores = serializers.JSONField(required=False, allow_null=True, default=None)
+    aggregated_scores = serializers.JSONField(required=False, allow_null=True, default=None)
+    image_count = serializers.IntegerField(
+        required=False, min_value=1, max_value=MAX_IMAGES, allow_null=True, default=None,
+    )
+    valid_image_count = serializers.IntegerField(
+        required=False, min_value=1, max_value=MAX_IMAGES, allow_null=True, default=None,
+    )
 
     def validate_symptom_answers(self, value):
         if value is None:
@@ -232,4 +271,61 @@ class CreateScreeningSerializer(serializers.Serializer):
                         f'symptom_answers row {index} "{key}" may be at most '
                         f'{self.MAX_SYMPTOM_TEXT_LENGTH} characters.',
                     )
+        return value
+
+    def validate_claude_tokens(self, value):
+        if value is None:
+            return value
+        if not isinstance(value, list) or len(value) > self.MAX_IMAGES:
+            raise serializers.ValidationError(
+                'claude_tokens must be a list of at most '
+                f'{self.MAX_IMAGES} tokens.',
+            )
+        for index, token in enumerate(value):
+            if not isinstance(token, str) or len(token) > 4096:
+                raise serializers.ValidationError(
+                    f'claude_tokens entry {index} must be a string.',
+                )
+        return value
+
+    def validate_image_scores(self, value):
+        if value is None:
+            return value
+        if not isinstance(value, list) or len(value) > self.MAX_IMAGES:
+            raise serializers.ValidationError(
+                f'image_scores must be a list of at most {self.MAX_IMAGES} vectors.',
+            )
+        for index, vector in enumerate(value):
+            if not isinstance(vector, list) or len(vector) != SCORE_CLASS_COUNT:
+                raise serializers.ValidationError(
+                    f'image_scores entry {index} must contain exactly '
+                    f'{SCORE_CLASS_COUNT} scores.',
+                )
+            for score in vector:
+                if not isinstance(score, (int, float)) or isinstance(score, bool):
+                    raise serializers.ValidationError(
+                        f'image_scores entry {index} must contain numbers only.',
+                    )
+                if not 0 <= score <= 100:
+                    raise serializers.ValidationError(
+                        f'image_scores entry {index} scores must be between 0 and 100.',
+                    )
+        return value
+
+    def validate_aggregated_scores(self, value):
+        if value is None:
+            return value
+        if not isinstance(value, list) or len(value) != SCORE_CLASS_COUNT:
+            raise serializers.ValidationError(
+                f'aggregated_scores must contain exactly {SCORE_CLASS_COUNT} scores.',
+            )
+        for score in value:
+            if not isinstance(score, (int, float)) or isinstance(score, bool):
+                raise serializers.ValidationError(
+                    'aggregated_scores must contain numbers only.',
+                )
+            if not 0 <= score <= 100:
+                raise serializers.ValidationError(
+                    'aggregated_scores scores must be between 0 and 100.',
+                )
         return value

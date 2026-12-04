@@ -469,8 +469,12 @@ If the veterinarian changes the diagnosis after reviewing the AI result, the vet
 AI screening is optional for owners.
 
 When image screening is used, the Claude image-validation gate is mandatory. The
-on-device classifier runs only when the gate returns `SUITABLE` and `ELIGIBLE`.
-A failed or rejected gate must not silently bypass validation.
+on-device classifier runs only when the gate returns `SUITABLE`, `ELIGIBLE`,
+`abnormality_visible: true`, a non-`FAR_AWAY` `subject_scale`, and
+`lesion_visibility: CLEAR`. A failed or rejected gate must not silently bypass
+validation; normal-looking skin (`abnormality_visible: false`), far-away/tiny
+subjects (`subject_scale: FAR_AWAY`), and normal or subtle findings
+(`lesion_visibility: NONE/SUBTLE`) are rejected.
 
 AI screening can be initiated by:
 
@@ -487,11 +491,14 @@ A consultation may have
 - One screening
 - Multiple screenings
 
-Each screening uses exactly one image and records
+Each screening session accepts 1 or 3-5 photos (exactly 2 is invalid; a run
+requires at least 3 Valid photos) and records
 
-- Prediction and confidence
+- Prediction and confidence (one consolidated result per run — the arithmetic
+  mean of the Valid photos' complete score vectors)
 - Model version
-- That single image
+- Every photo with its own review result and score vector, plus session
+  counts (`image_count`, `valid_image_count`)
 - Optional independent review status, model, structured result, latency, and
   token usage
 - Deterministic cross-analysis status and summary
@@ -503,8 +510,8 @@ confirmation.
 
 Screenings are created only from on-device AI results (`source: DEVICE`).
 Mock or server-fabricated screenings are rejected. A screening can be saved
-only after the image-validation gate approved the photo (suitable and eligible)
-and the on-device classifier produced the prediction. If the review fails or
+only after the image-validation gate approved every photo (suitable, eligible,
+and a visible abnormality) and the on-device classifier produced the prediction. If the review fails or
 does not approve the photo, no screening record is created; the failure state
 is shown to the owner without inventing findings.
 
@@ -615,11 +622,11 @@ Owner-reported vaccination records may be deleted by their owner; every create, 
 
 ## Owner-Initiated Screening
 
-Capture Exactly One Image (Mobile)
+Capture 1 or 3-5 Photos (Mobile)
 
 ↓
 
-Run TensorFlow.js Classifier On-Device
+Run TensorFlow.js Classifier On-Device (one score vector per Valid photo)
 
 ↓
 
@@ -631,7 +638,7 @@ Display Both Results Separately
 
 ↓
 
-Upload Single Image and Both Outputs to Backend
+Upload Valid Photos and Both Outputs to Backend
 
 ↓
 
@@ -639,7 +646,7 @@ Veterinarian Reviews During Next Consultation
 
 ## Veterinarian-Initiated Screening
 
-Capture Exactly One Image (Mobile or Upload)
+Capture 1 or 3-5 Photos (Mobile or Upload)
 
 ↓
 

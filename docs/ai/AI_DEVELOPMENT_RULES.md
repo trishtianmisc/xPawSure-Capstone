@@ -387,12 +387,12 @@ Never:
 
 Always:
 
-- Validate exactly one image per screening
+- Validate every photo of a 1-5 photo screening session (minimum 3 valid photos to run; exactly 2 photos is invalid)
 - Preprocess correctly
 - Run on-device inference
 - Store model version
 - Keep the classifier and review outputs independent
-- Upload the single image and both outputs
+- Upload every Valid photo and both outputs
 - Treat `COMPATIBLE` as agreement only, not confirmation
 
 Image screening must request the non-diagnostic Claude validation gate through

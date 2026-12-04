@@ -107,40 +107,55 @@ Camera / Gallery
 
 ↓
 
-Capture Exactly One Image
+Capture Up to 5 Photos (slot grid)
 
 ↓
 
-Prepare One 512 px JPEG
+Prepare One 512 px JPEG per Photo
 
 ↓
 
-Claude Vision image-validation gate
-(MIME + signature + size check, structured tool call)
+Claude Vision image-validation gate — one call per photo
+(MIME + signature + size check, structured tool call; each call
+returns a signed token bound to owner + image SHA-256;
+per-photo status: Pending → Validating → Valid / Invalid)
 
 ↓
 
-Suitable and eligible?
+Suitable + eligible + visible abnormality?
         │
    ┌────┴────┐
    │ No      │ Yes
    ↓         ↓
-Show gate   EfficientNetB0 (TensorFlow.js)
-result      Preprocessing → softmax → confidence + top predictions
+Show gate   EfficientNetB0 (TensorFlow.js) on every Valid photo
+result      Preprocessing → softmax → one complete 5-class score
+            vector per photo (percent, 0-100, 2 dp)
    │         │
    └────┬────┘
         ↓
-Display validated result, classifier output when it exists, and
-Claude's independent findings
+Run needs at least 3 Valid photos (MIN_VALID_IMAGES = 3);
+exactly 2 photos is never a valid session size (UI and API → 400)
         ↓
-Save single image + both outputs (on Save, or before booking)
+Consolidated result = arithmetic mean of the complete vectors:
+S(c) = (1/N) * sum over the N valid photos
+(denominator = actual number of valid photos; Top-1/Top-3 ranked
+ from the mean vector — no majority voting, no averaging of Top-1
+ labels, no fusion with Claude)
+        ↓
+Display one consolidated prediction/confidence, one Care
+Guidelines card, and Claude's independent findings
+        ↓
+Save Valid photos + one screening record per run
+(on Save, or before booking)
         ↓
 Backend records deterministic cross-analysis for audit
 ```
 
-If the gate rejects the image, the classifier is not run and no prediction is
-shown. If the gate fails, the classifier is not run and the owner gets a retry
-or error message. If the classifier fails after approval, no prediction is
+If the gate rejects a photo, it is marked Invalid and blocks the run until it
+is removed or replaced — it is never silently excluded; the classifier is not
+run on it. If the gate fails, the classifier is not run and the owner gets a
+retry or error message. If the classifier fails on a photo after approval,
+that photo is marked Invalid and blocks the run the same way; no prediction is
 fabricated and the Claude findings remain visible. No findings are fabricated
 for a failed review.
 
@@ -301,30 +316,39 @@ Confidence thresholds may be adjusted after clinical evaluation.
 # 13. Inference Workflow
 
 ```
-Capture One Image
+Capture 1 or 3-5 Photos (slot grid; exactly 2 rejected)
 
 ↓
 
-Prepare One 512 px JPEG
+Prepare One 512 px JPEG per Photo
 
 ↓
 
-POST /api/owner/screenings/vision-analysis/
-(Claude gate; nothing persisted)
+POST /api/owner/screenings/vision-analysis/ once per photo
+(Claude gate; one signed token per photo; nothing persisted)
 
 ↓
 
-Eligible?
+Per photo: SUITABLE + ELIGIBLE + abnormality_visible: true
+           + subject_scale in CLOSE_UP/MID_RANGE
+           + lesion_visibility CLEAR?
    │
-   ├─ No → show gate explanation, no classifier
+   ├─ No → photo marked Invalid; run blocked until the photo is
+   │        removed or replaced (never silently excluded)
    │
-   └─ Yes → run TensorFlow.js EfficientNetB0 on the same JPEG
+   └─ Yes → run TensorFlow.js EfficientNetB0 on every Valid photo
                     ↓
-             Prediction + confidence
+             One complete 5-class score vector per photo
                     ↓
-        Display classifier result + Care Guidelines card
+        Consolidated result = arithmetic mean of the vectors:
+        S(c) = (1/N) * sum over the N valid photos
+        (Top-1/Top-3 from the mean vector — no majority voting,
+         no averaging of Top-1 labels, no fusion with Claude)
                     ↓
-        Save image + both outputs (on Save, or before booking)
+        Display one consolidated result + Care Guidelines card
+                    ↓
+        Save Valid photos + one screening record per run
+        (on Save, or before booking)
                     ↓
         Backend records deterministic cross-analysis
 ```
@@ -362,8 +386,14 @@ The backend receives:
 - On-device confidence
 - On-device model version
 - Inference time
-- Exactly one captured image
-- Signed summary of the image-validation gate (only eligible results are saved)
+- Every Valid photo of the session (1 or 3-5 images; the first Valid photo is
+  the cover and populates the screening-level Claude fields)
+- Per-photo score vectors (`ASI_SCORES`) and per-photo Claude review results
+  (`ASI_CLAUDE_RESULT`), plus the consolidated mean vector
+  (`AIS_AGGREGATED_SCORES`) and session counts (`AIS_IMAGE_COUNT`,
+  `AIS_VALID_IMAGE_COUNT`)
+- Signed summary of the image-validation gate for each photo (only eligible
+  results are saved)
 - Consultation ID (when later linked)
 
 `prediction` and `confidence` are the raw on-device classifier output. The
@@ -375,18 +405,23 @@ influence prediction, confidence, ranking, review, or booking, and no
 questionnaire content is included in any AI prompt.
 
 Before the final create request, the mobile app must call
-`POST /api/owner/screenings/vision-analysis/`. That endpoint:
+`POST /api/owner/screenings/vision-analysis/` once per added photo (up to 5
+calls per session). That endpoint:
 
-- accepts exactly one image;
+- accepts exactly one photo per call;
 - validates its MIME type, decoded format, size, and pixel count;
 - calls Anthropic with a structured tool schema;
 - returns `image_suitability` and `screening_eligibility`;
 - returns a signed token bound to the owner and image SHA-256;
 - persists nothing.
 
-The gate distinguishes these owner-facing outcomes:
+The gate returns these internal statuses; the mobile app shows one universal
+owner-facing precaution for every non-`SUITABLE` status and keeps the specific
+status/reason for internal processing:
 
 - `NOT_DOG_SKIN` → `Not a Dog Image` (only when no dog is visible)
+- `SKIN_NOT_VISIBLE` → `Affected Skin Not Visible` (too far away or the affected
+  area is not clearly visible)
 - `NO_VISIBLE_LESIONS` → `No Visible Skin Concerns` (only when dog skin is
   clearly visible and no obvious lesions are present; this does not rule out
   disease)
@@ -394,18 +429,59 @@ The gate distinguishes these owner-facing outcomes:
 - `POOR_QUALITY` → `Photo Not Clear Enough`
 - `UNCERTAIN` → `Unable to Assess`
 
+The universal owner-facing message is:
+`For best results, capture a clear, well-lit photo of your dog's skin. Keep the area centered and close enough to see the details.`
+
+Operational failures (`NOT_CONFIGURED`, timeout, rate limit, provider error,
+malformed response) are not suitability outcomes and keep their diagnostic
+messages.
+
+The review is fail-closed. The prompts require an ordered check — dog present,
+skin area visible, whole-frame framing/scale, lesion clarity, quality, and a
+visible abnormality — and the backend independently cross-checks the structured
+`dog_present`, `skin_area_visible`, `subject_scale`, `lesion_visibility`, and
+`abnormality_visible` facts, downgrading any inconsistent `SUITABLE` claim and
+rejecting missing, non-boolean, or non-enum facts as `MALFORMED_RESPONSE`.
+Normal-looking skin (`abnormality_visible: false`) is downgraded to
+`NO_VISIBLE_LESIONS` / `NOT_ELIGIBLE`; a far-away subject
+(`subject_scale: FAR_AWAY`) is downgraded to `SKIN_NOT_VISIBLE` /
+`NOT_ELIGIBLE` even when the result claims `NO_VISIBLE_LESIONS`; a
+`lesion_visibility` of `NONE` or `SUBTLE` is downgraded to
+`NO_VISIBLE_LESIONS` / `NOT_ELIGIBLE`; none can pass the gate. Diffuse pink
+skin under thin white/light fur, nipples/areolae, fur or saliva staining,
+pinpoint dots, and scattered pinpoints without surrounding change are `NONE`
+and never `CLEAR`.
+`abnormality_visible` records a visible finding only and is not a diagnosis;
+`subject_scale` records framing only; `lesion_visibility` records lesion
+clarity only. A photo becomes Valid only on a `SUITABLE` + `ELIGIBLE` +
+`abnormality_visible: true` result with `subject_scale` in `CLOSE_UP` or
+`MID_RANGE` and `lesion_visibility: CLEAR`; `NOT_CONFIGURED` and every other
+failure status reject the photo, so the classifier never runs and nothing is
+saved without the gate.
+
 A visible dog whose skin cannot be assessed, for example because fur covers the
-skin or the affected area is out of frame, must receive `UNCERTAIN` rather than
-`NOT_DOG_SKIN` or `NO_VISIBLE_LESIONS`. These non-eligible results do not run
-the on-device classifier.
+skin or the affected area is out of frame or too distant, must receive
+`SKIN_NOT_VISIBLE` or `UNCERTAIN` rather than `NOT_DOG_SKIN` or
+`NO_VISIBLE_LESIONS`. These non-eligible results do not run the on-device
+classifier.
 
 None of these outcomes runs the classifier or displays a disease prediction.
 
-The mobile app runs the on-device classifier only when the review returns
-`screening_eligibility: ELIGIBLE`. The final `POST /api/owner/screenings/`
-request is multipart, validates the image once, stores it once, and records both
-AI outputs. The backend stores the on-device values without modification. It
-never runs the EfficientNetB0 model.
+The mobile app runs the on-device classifier only on Valid photos. The final
+`POST /api/owner/screenings/` request is multipart with the `image` field
+repeated once per Valid photo (1 photo = legacy single-image flow, 3-5 photos
+= multi-image flow; exactly 2 photos → 400, more than 5 → 400) plus the session
+metadata: `claude_tokens` (array aligned with the files; each must verify
+against that photo's SHA-256 and be `SUITABLE` + `ELIGIBLE` +
+`abnormality_visible: true` with `subject_scale` in `CLOSE_UP` or `MID_RANGE`
+and `lesion_visibility: CLEAR` or the whole request → 400), `image_scores`
+(one 5-number percent vector per photo),
+`aggregated_scores` (5 numbers; the server recomputes the mean from
+`image_scores` and rejects a mismatch > 0.5), `image_count`, and
+`valid_image_count` (must equal the uploaded photo count). The backend
+validates every photo once, stores every Valid photo, and records both AI
+outputs on exactly one screening record. It stores the on-device values
+without modification and never runs the EfficientNetB0 model.
 
 Anthropic configuration is environment-only:
 
@@ -415,7 +491,9 @@ Anthropic configuration is environment-only:
 - `ANTHROPIC_MAX_TOKENS`
 
 The API key and image bytes are never logged. If the key is absent, the review
-status is `NOT_CONFIGURED`; the classifier is not run and the owner sees a
+status is `NOT_CONFIGURED`; if Anthropic rejects a key that is present
+(HTTP 401/403), the status is `PROVIDER_ERROR` with a detail that names the
+rejected-key cause. Either way the classifier is not run and the owner sees a
 retry/error message. A failed or non-eligible review token cannot be saved.
 
 ---
@@ -426,8 +504,12 @@ Each screening record stores:
 
 - On-device prediction and confidence
 - On-device model version and inference time
-- One image reference (Supabase Storage, with a local fallback in development)
-- Image content type, size, and SHA-256
+- 1-5 image references (local media storage under `MEDIA_ROOT`), ordered by
+  slot (`ASI_ORDER`; the first Valid photo is the cover at order 0)
+- Image content type, size, and SHA-256 for each photo
+- Per-photo score vector and per-photo Claude review result
+- Consolidated mean score vector and session counts (nullable for legacy
+  single-image/image-less screenings)
 - Claude review status, model, structured result, timestamp, latency, and usage
 - Deterministic cross-analysis status and summary
 - Timestamp
@@ -632,7 +714,8 @@ The AI may produce incorrect predictions when:
 
 The image-validation review has additional limitations:
 
-- It sees only one photograph and cannot examine the whole animal.
+- Each review call sees only one photograph and cannot examine the whole
+  animal; a session combines at most 5 such views.
 - It may describe features without identifying a category.
 - It can reject a photo because of blur, poor lighting, a missing dog, a wound,
   or an ambiguous appearance.

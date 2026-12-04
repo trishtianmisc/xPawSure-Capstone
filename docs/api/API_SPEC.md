@@ -2250,11 +2250,26 @@ All screenings are created from **on-device AI results** (`source: "DEVICE"`).
 Server-side mock screenings no longer exist; older `MOCK` rows were deleted
 by migration `ai_screenings.0003`.
 
-A screening uses exactly one image. The mobile app prepares one 512 px JPEG and
-first sends it to the Anthropic image-validation gate. Only when Claude marks
-the image suitable and eligible does the same image run through the on-device
-EfficientNetB0 classifier. The two results are stored separately and are never
-averaged into a combined probability.
+A screening session uses 1 photo (legacy single-image flow) or 3–5 photos
+(multi-image flow). Exactly 2 photos is never a valid session size: the
+create endpoint returns `400`, and more than 5 photos (`MAX_SCREENING_IMAGES =
+5`) also returns `400`. The mobile app prepares one 512 px JPEG per photo and
+first sends each photo — one call per photo — to the Anthropic image-validation
+gate. Only when Claude marks a photo suitable and eligible with a visible
+abnormality does that photo run through the on-device EfficientNetB0 classifier;
+a photo whose inference later
+fails is marked Invalid and blocks the run until it is removed or replaced. A
+run requires at least 3 Valid photos (`MIN_VALID_IMAGES = 3`).
+
+Every Valid photo produces one complete 5-class score vector (percent,
+0–100, 2 dp). The consolidated result is the arithmetic mean of those complete
+vectors, `S(c) = (1/N) * sum over the N valid photos` — the denominator is the
+actual number of valid photos — with Top-1/Top-3 ranked from the mean vector.
+There is no majority voting, no averaging of Top-1 labels, and no fusion with
+Claude: the classifier and Claude review remain independent (agreement is not
+confirmation). The two results are stored separately and are never averaged
+into a combined probability. One run creates exactly one screening record with
+one consolidated prediction/confidence and one care-guidelines card.
 
 The `prediction` and `confidence` fields are the raw on-device classifier
 output — the sole primary result. The questionnaire's display-ready answer rows
@@ -2265,9 +2280,13 @@ a request or stored field, and `symptom_answers` can never influence the AI
 outputs.
 
 Owner write endpoints are rate limited (`VISION_ANALYSIS_THROTTLE_RATE`,
-`SCREENING_CREATE_THROTTLE_RATE`). Image uploads are capped by
-`SCREENING_IMAGE_MAX_BYTES` and validated by MIME type, file signature, and
-pixel count.
+`SCREENING_CREATE_THROTTLE_RATE`). The vision-analysis endpoint accepts
+exactly ONE photo per call, and the mobile app calls it once per added photo,
+so a screening session uses up to 5 vision calls; deployments should set
+`VISION_ANALYSIS_THROTTLE_RATE=50/hour` in the backend `.env` so a session is
+not cut off mid-run (the `settings.py` default stays `10/hour`). Image uploads
+are capped by `SCREENING_IMAGE_MAX_BYTES` and validated by MIME type, file
+signature, and pixel count.
 
 ## GET /api/owner/screenings/
 
@@ -2323,7 +2342,12 @@ Response:
         "result": {
           "image_suitability": "SUITABLE",
           "screening_eligibility": "ELIGIBLE",
-          "screening_message": "The photo is clear enough and shows a pattern that can be assessed by the on-device screening model.",
+          "screening_message": "Dog detected and affected skin area is sufficiently visible.",
+          "dog_present": true,
+          "skin_area_visible": true,
+          "subject_scale": "MID_RANGE",
+          "lesion_visibility": "CLEAR",
+          "abnormality_visible": true,
           "visible_features": ["Red patches", "Thinning hair around the muzzle"],
           "image_quality": { "adequate": true, "observations": ["..."] },
           "condition_assessment": {
@@ -2345,6 +2369,12 @@ Response:
     }
   ]
 }
+
+Each result also carries the multi-image session fields: `images` (every
+stored photo: `url`, `content_type`, `size_bytes`, `sha256`, `created_at`,
+`scores`), `aggregated_scores` (the stored mean vector), `image_count`, and
+`valid_image_count`. `image` is the cover photo (slot 0). The aggregate and
+count fields are `null` for legacy single-image or image-less screenings.
 
 `ais_is_correct` is `null` until a consultation with a diagnosis is saved for
 the linked appointment; it then becomes `true`/`false` (see verdict rules
@@ -2422,36 +2452,62 @@ Multipart fields:
 | `model_version` | yes | On-device model version |
 | `inference_time_ms` | no | Integer |
 | `device` | no | e.g. `android`, `ios` |
-| `image` | yes for validated screening | Exactly one file under this field |
-| `claude_token` | yes with image | Signed token from the vision-analysis endpoint |
+| `image` | yes for validated screening | Repeated once per Valid photo (1 = legacy flow, 3-5 = multi-image flow). The first Valid photo (slot 0) is the cover |
+| `claude_token` | yes with a single image | Signed token from the vision-analysis endpoint (legacy single-photo flow) |
+| `claude_tokens` | yes for multi-image | JSON array aligned with the `image` files — one signed token per photo |
+| `image_scores` | yes for multi-image | JSON array of 5-number percent vectors (0-100), one per uploaded photo |
+| `aggregated_scores` | yes for multi-image | 5 numbers (mean vector, class order); the server recomputes the mean from `image_scores` and rejects a mismatch > 0.5 |
+| `image_count` | no for multi-image | Photos in the session when the run started; must be at least the uploaded photo count |
+| `valid_image_count` | yes for multi-image | Photos actually analyzed; must equal the uploaded photo count |
 | `symptom_answers` | no | JSON string of an array of up to 12 `{"question","answer"}` rows (each string ≤ 300 chars). Display-only; multipart sends the JSON string, plain JSON requests may send the array itself |
 
 Rules:
 
-- Exactly one file may be uploaded. Multiple files, unexpected field names, or
-  an array under `image` return `400`.
+- The `image` field is repeated once per photo: 1 photo (legacy single-image
+  flow) or 3-5 photos (multi-image flow). Exactly 2 photos returns `400`
+  ("Provide either 1 photo or 3-5 photos for a screening."); more than 5
+  photos (`MAX_SCREENING_IMAGES = 5`) returns `400`. Unexpected field names
+  return `400`.
 - `symptom_answers` must be a list of at most 12 objects with exactly the
   `question` and `answer` keys, both strings of at most 300 characters.
   Anything else (non-list, extra keys, non-string or oversized values, or
   malformed JSON in multipart) returns `400` with a field-level error. The
   stored rows are supplementary display data and can never modify the
   persisted prediction, confidence, status, review outputs, or booking.
-- The file must be a valid JPEG, PNG, or WebP whose declared MIME type matches
-  its decoded format. Empty, oversized, or invalid files return `400`.
-- An uploaded image requires a signed validation token. The image SHA-256 must
-  match the token. Invalid, expired, or mismatched tokens return `400`.
-- The token must represent a completed `OK` review with
-  `image_suitability: "SUITABLE"` and `screening_eligibility: "ELIGIBLE"`.
-  Failed or non-eligible validations return `400`; no classifier result is
-  saved.
-- The image is stored once, after the screening row is created. If storage
-  fails, the row is rolled back and `502` is returned.
+- Every uploaded photo must be a valid JPEG, PNG, or WebP whose declared MIME
+  type matches its decoded format. Empty, oversized, or invalid files return
+  `400`.
+- Every uploaded photo requires a signed validation token. In a multi-image
+  request, `claude_tokens` must contain exactly one token per uploaded file
+  (array length equals the file count), and each token's image SHA-256 must
+  match its photo. Invalid, expired, or mismatched tokens return `400`.
+- Each token must represent a completed `OK` review with
+  `image_suitability: "SUITABLE"`, `screening_eligibility: "ELIGIBLE"`,
+  `abnormality_visible: true`, `subject_scale` in `CLOSE_UP` or `MID_RANGE`,
+  and `lesion_visibility: "CLEAR"`. One failed or non-eligible token rejects
+  the whole request with `400`; no classifier result is saved.
+- For multi-image requests, `image_scores` must contain one 5-number vector
+  per uploaded photo and `valid_image_count` must equal the uploaded photo
+  count; `aggregated_scores` must match the server-recomputed mean of
+  `image_scores` within 0.5 per class. Violations return `400`.
+- Each image is stored after the screening row is created. If storage fails,
+  the row is rolled back and `502` is returned.
 - Reusing a token with a different image or user is rejected.
 - A legacy JSON request without an image remains accepted for backward
   compatibility and creates a screening with `claude.status:
   "NOT_REQUESTED"`.
 
-Response `201` with the screening object (see GET above).
+Response `201` with the screening object (see GET above). The response keeps
+the existing `image` object (the cover photo) and adds:
+
+- `images` — every stored photo of the session: `url`, `content_type`,
+  `size_bytes`, `sha256`, `created_at`, and `scores` (that photo's 5-number
+  percent vector)
+- `aggregated_scores` — the stored mean vector (5 numbers, class order;
+  `null` for legacy single-image/image-less screenings)
+- `image_count` — photos in the session when the run started
+- `valid_image_count` — photos actually analyzed (always equals the number of
+  uploaded files in a multi-image request)
 
 Business rules:
 
@@ -2469,11 +2525,19 @@ Business rules:
 Requires authentication (Owner role). Runs the Anthropic image-validation gate
 before any on-device screening. Nothing is persisted.
 
+This endpoint is unchanged for multi-image sessions: it accepts exactly ONE
+photo per call. The mobile app calls it once per photo as each photo is added
+to the slot grid, so a screening session uses up to 5 vision calls; each call
+returns its own signed token bound to the owner and that photo's SHA-256.
+Deployments should therefore set `VISION_ANALYSIS_THROTTLE_RATE=50/hour` in
+the backend `.env` (the `settings.py` default stays `10/hour`) so a session is
+not cut off mid-run.
+
 Request (`multipart/form-data`):
 
 | Field | Required | Notes |
 |-------|----------|-------|
-| `image` | yes | Exactly one JPEG, PNG, or WebP |
+| `image` | yes | Exactly ONE JPEG, PNG, or WebP per call |
 
 Response `200`:
 
@@ -2486,7 +2550,12 @@ Response `200`:
   "result": {
     "image_suitability": "POOR_QUALITY",
     "screening_eligibility": "NOT_ELIGIBLE",
-    "screening_message": "The photo is too blurred or poorly lit for screening. Please upload a clearer, well-lit photo.",
+    "screening_message": "The image is too blurry or dark. Please take another photo with better lighting and focus.",
+    "dog_present": true,
+    "skin_area_visible": true,
+    "subject_scale": "MID_RANGE",
+    "lesion_visibility": "SUBTLE",
+    "abnormality_visible": true,
     "visible_features": ["The image is blurred"],
     "image_quality": { "adequate": false, "observations": ["..."] },
     "condition_assessment": {
@@ -2503,28 +2572,98 @@ Response `200`:
 
 `image_suitability` values:
 
-- `SUITABLE` (clear enough and potentially a supported canine skin disease)
-- `POOR_QUALITY` (blurred or poorly lit)
-- `NOT_DOG_SKIN` (no dog or no canine skin is visible; shown as `Not a Skin Image`)
-- `NO_VISIBLE_LESIONS` (canine skin is visible and appears normal; shown as
-  `Skin Appears Healthy` with a does-not-rule-out-disease caveat)
-- `WOUND_OR_INJURY` (more consistent with a wound or injury; shown as
-  `Possible Wound or Injury`, never as healthy skin)
-- `UNCERTAIN` (cannot be confidently assessed)
+- `SUITABLE` (a dog is present with a sufficiently visible skin/fur area, the
+  subject is not `FAR_AWAY`, `lesion_visibility` is `CLEAR`, a visible
+  abnormality is clearly present, and the photo is clear enough to assess a
+  supported canine skin disease)
+- `POOR_QUALITY` (the image is too blurry or dark; the owner app shows the
+  universal photo precaution message)
+- `NOT_DOG_SKIN` (no dog detected in the photo; the owner app shows the
+  universal photo precaution message)
+- `SKIN_NOT_VISIBLE` (the dog is too far away or the affected skin area is
+  not clearly visible; the owner app shows the universal photo precaution
+  message)
+- `NO_VISIBLE_LESIONS` (canine skin is visible and appears normal; kept
+  distinct internally from the other rejection statuses; the owner app shows
+  the universal photo precaution message)
+- `WOUND_OR_INJURY` (more consistent with a wound or injury, never as healthy
+  skin; the owner app shows the universal photo precaution message)
+- `UNCERTAIN` (cannot be confidently assessed; the owner app shows the
+  universal photo precaution message)
+
+`subject_scale` values:
+
+- `CLOSE_UP` (the affected skin area fills most of the frame)
+- `MID_RANGE` (the dog and affected area are clearly visible at a reasonable
+  distance)
+- `FAR_AWAY` (the dog or affected area is small in the overall frame,
+  surrounded by a large border/background, or too distant for reliable
+  fine-detail assessment). `FAR_AWAY` is never eligible: `SUITABLE` and
+  `NO_VISIBLE_LESIONS` results are downgraded to `SKIN_NOT_VISIBLE` /
+  `NOT_ELIGIBLE`.
+
+`lesion_visibility` values:
+
+- `NONE` — normal skin or normal anatomy only: diffuse pink skin under
+  thin white/light fur, nipples and areolae (including a circular or oval
+  raised pink, tan, or brown structure and its surrounding ring), skin folds,
+  normal pigment spots, grooming marks, shadows, a pinpoint red or brown dot,
+  flea dirt, a small nick, one tiny scab, yellowish/greenish fur staining,
+  saliva staining, or scattered pinpoints without surrounding change.
+- `SUBTLE` — possible mild redness or one small nonspecific mark without a
+  clear lesion pattern; never screenable.
+- `CLEAR` — a distinct, clearly demarcated lesion that is obvious at a glance
+  and has surrounding change, such as a patch of erythema with scaling or
+  crusting, a raised plaque, a pustule, an ulcer, or an area of hair loss.
+  A nipple/areola, fur staining, scattered pinpoints, diffuse discoloration,
+  or mild pinkness is never `CLEAR`. `SUITABLE` requires `CLEAR`; `NONE` and
+  `SUBTLE` are never eligible and downgrade a `SUITABLE` claim to
+  `NO_VISIBLE_LESIONS` / `NOT_ELIGIBLE`.
+
+The server still returns an internal `screening_message` for diagnostics and
+telemetry, but the owner app does not render per-status rejection copy. Every
+non-`SUITABLE` result shows the one universal precaution message; operational
+failures (timeouts, rate limits, provider errors, incomplete responses) keep
+their diagnostic `detail`.
+
+`abnormality_visible` is a visible-finding fact only; it is not a disease
+diagnosis and never confirms a condition. `subject_scale` is a framing fact
+only and `lesion_visibility` is a lesion-clarity fact only; neither identifies
+a disease.
+
+The review is a fail-closed gate: the backend cross-checks the structured
+`dog_present`, `skin_area_visible`, `subject_scale`, `lesion_visibility`, and
+`abnormality_visible` facts against the claimed suitability and downgrades any
+inconsistent `SUITABLE` result (`dog_present: false` → `NOT_DOG_SKIN`,
+`skin_area_visible: false` → `SKIN_NOT_VISIBLE`, `subject_scale: FAR_AWAY` →
+`SKIN_NOT_VISIBLE`, `lesion_visibility: NONE/SUBTLE` →
+`NO_VISIBLE_LESIONS`, `abnormality_visible: false` → `NO_VISIBLE_LESIONS`, all
+`NOT_ELIGIBLE`). A `FAR_AWAY` result that claims `NO_VISIBLE_LESIONS` is also
+downgraded to `SKIN_NOT_VISIBLE`. A response missing any of these facts, or
+carrying a non-boolean/non-enum value, is rejected as
+`MALFORMED_RESPONSE`. Every failure status (`NOT_CONFIGURED`, `TIMEOUT`,
+`RATE_LIMITED`, `QUOTA_EXHAUSTED`, `MALFORMED_RESPONSE`, `PROVIDER_ERROR`)
+marks the photo invalid in the mobile app — a photo is never auto-Valid
+without a `SUITABLE` + `ELIGIBLE` review that reports a visible abnormality,
+a non-`FAR_AWAY` subject scale, and a `CLEAR` lesion.
 
 Only `SUITABLE` may pair with `screening_eligibility: "ELIGIBLE"`. Every other
 suitability value is `NOT_ELIGIBLE`; the mobile app must not run the classifier
-and the final create endpoint rejects the token.
+and the final create endpoint requires `SUITABLE` + `ELIGIBLE` +
+`abnormality_visible: true` + `subject_scale` in `CLOSE_UP` or `MID_RANGE` +
+`lesion_visibility: "CLEAR"`.
 
 Status values:
 
 - `OK`
-- `NOT_CONFIGURED` (missing `ANTHROPIC_API_KEY`)
+- `NOT_CONFIGURED` (missing `ANTHROPIC_API_KEY` — the key was never set on the server)
 - `TIMEOUT`
 - `RATE_LIMITED`
 - `QUOTA_EXHAUSTED`
 - `MALFORMED_RESPONSE`
-- `PROVIDER_ERROR`
+- `PROVIDER_ERROR` (Anthropic unavailable/transport failure, or the configured
+  key was rejected with HTTP 401/403 — in that case `detail` explicitly says
+  the server's API key was rejected, never that review is "not configured")
 
 A failed review still returns a signed token, but the final create endpoint
 rejects it. The mobile app shows a retry/error message and does not run the

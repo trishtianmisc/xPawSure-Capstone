@@ -16,6 +16,16 @@ export interface ResultNavigationContext {
   claudeRequestFailed?: string
   deviceFailed?: string
   classifierSkipped?: string
+  /** JSON: per-image reports (uri, percent scores, similarity, save token). */
+  imageReports?: string
+  /** JSON: aggregated five-class scores in percent, model index order. */
+  aggregatedScores?: string
+  /** Mean feature similarity across the analyzed images (decimal string). */
+  meanFeatureSimilarity?: string
+  /** Number of images actually analyzed for this consolidated result. */
+  validImageCount?: string
+  /** Number of photos the owner had in the session when the run started. */
+  submittedImageCount?: string
 }
 
 /**
@@ -43,6 +53,11 @@ export function buildResultNavigationParams(
     classifierSkipped: ctx.classifierSkipped ?? 'false',
     claude: ctx.claude ?? '',
     claudeRequestFailed: ctx.claudeRequestFailed ?? 'false',
+    imageReports: ctx.imageReports ?? '',
+    aggregatedScores: ctx.aggregatedScores ?? '[]',
+    meanFeatureSimilarity: ctx.meanFeatureSimilarity ?? '',
+    validImageCount: ctx.validImageCount ?? '',
+    submittedImageCount: ctx.submittedImageCount ?? '',
     answers: JSON.stringify(answers),
     stoppingReason: decision.reason ?? '',
     answeredCount: String(decision.answeredCount),

@@ -13,9 +13,9 @@ describe('classifyReviewOutcome', () => {
     assert.equal(classifyReviewOutcome('OK', false), 'abort')
   })
 
-  it('previews when the review backend is not configured, with or without findings', () => {
-    assert.equal(classifyReviewOutcome('NOT_CONFIGURED', false), 'preview-only')
-    assert.equal(classifyReviewOutcome('NOT_CONFIGURED', true), 'preview-only')
+  it('aborts when the review backend is not configured, with or without findings', () => {
+    assert.equal(classifyReviewOutcome('NOT_CONFIGURED', false), 'abort')
+    assert.equal(classifyReviewOutcome('NOT_CONFIGURED', true), 'abort')
   })
 
   const aborting: ClaudeAnalysisStatus[] = [
@@ -47,7 +47,7 @@ describe('classifyReviewOutcome', () => {
     ]
     for (const status of all) {
       const outcome = classifyReviewOutcome(status, true)
-      assert.ok(['run-gate', 'preview-only', 'abort'].includes(outcome), status)
+      assert.ok(['run-gate', 'abort'].includes(outcome), status)
     }
   })
 })

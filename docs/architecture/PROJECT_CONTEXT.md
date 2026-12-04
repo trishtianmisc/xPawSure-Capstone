@@ -307,11 +307,12 @@ result.
 
 Screening pipeline:
 
-Capture Exactly One Image
+Capture 1 or 3-5 Photos (slot grid; a run needs at least 3 Valid photos —
+exactly 2 is rejected)
 
 ↓
 
-Prepare One JPEG
+Prepare One JPEG per Photo
 
 ↓
 
@@ -343,7 +344,7 @@ Confidence
 
 ↓
 
-Upload Image + Result to Backend
+Upload Valid Photos + Result to Backend
 
 The backend stores the result and the independent structured image review. It
 never runs the classifier and never combines the two outputs.

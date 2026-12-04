@@ -2,6 +2,7 @@ import json
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from django.core.cache import cache
 from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -28,6 +29,7 @@ MNL = ZoneInfo('Asia/Manila')
 class OwnerScreeningBase(TestCase):
 
     def setUp(self):
+        cache.clear()
         self.owner_user = self._create_user(OWNER_EMAIL, UserRole.OWNER, 'Olive', 'Owner')
         self.owner = OwnerProfile.objects.create(usr_id=self.owner_user)
         self.pet = Pet.objects.create(own_id=self.owner, pet_name='Rex', pet_sex=Sex.MALE)

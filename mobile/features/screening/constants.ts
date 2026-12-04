@@ -1,3 +1,23 @@
+import type { ClaudeImageSuitability } from './types'
+
+/**
+ * Single owner-facing precaution shown for every photo that fails image
+ * suitability validation. The backend still returns the specific status and
+ * reason for internal processing; only the user-facing text is unified.
+ */
+export const SCREENING_IMAGE_PRECAUTION_MESSAGE =
+  "For best results, capture a clear, well-lit photo of your dog's skin. Keep the area centered and close enough to see the details."
+
+/**
+ * Returns the universal precaution for any non-SUITABLE image, or null when
+ * the gate approved the photo (SUITABLE).
+ */
+export function imageValidationPrecaution(
+  suitability: ClaudeImageSuitability,
+): string | null {
+  return suitability === 'SUITABLE' ? null : SCREENING_IMAGE_PRECAUTION_MESSAGE
+}
+
 export const DISEASE_META: Record<string, { color: string; icon: string }> = {
   ALLERGIC_DERMATITIS: { color: '#E67E22', icon: 'alert-circle-outline' },
   BACTERIAL: { color: '#C0392B', icon: 'bacteria-outline' },

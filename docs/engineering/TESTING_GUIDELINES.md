@@ -349,7 +349,7 @@ Verify:
 ☐ Independent review status mapping (`NOT_CONFIGURED`, `TIMEOUT`,
   `RATE_LIMITED`, `QUOTA_EXHAUSTED`, `MALFORMED_RESPONSE`, `PROVIDER_ERROR`)
 
-☐ Exactly one image accepted and validated
+☐ 1 or 3-5 images accepted, exactly 2 rejected; every image validated
 
 ☐ Classifier and review outputs never averaged or fused
 

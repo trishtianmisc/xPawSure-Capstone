@@ -23,6 +23,10 @@ import { CareGuidelinesCard } from '../../../../features/screening/components/Ca
 import { SymptomSummaryCard } from '../../../../features/screening/components/SymptomSummaryCard'
 import { useCreateScreening } from '../../../../features/screening/hooks/useCreateScreening'
 import { buildScreeningSavePayload } from '../../../../features/screening/savePayload'
+import {
+  imageValidationPrecaution,
+  SCREENING_IMAGE_PRECAUTION_MESSAGE,
+} from '../../../../features/screening/constants'
 import type {
   ClaudeAnalysisResponse,
   ClaudeImageSuitability,
@@ -57,12 +61,17 @@ const GATE_META: Record<
   POOR_QUALITY: {
     color: '#E67E22',
     icon: 'image-off-outline',
-    title: 'Photo Not Clear Enough',
+    title: 'Photo Needs Attention',
   },
   NOT_DOG_SKIN: {
     color: '#E67E22',
     icon: 'image-off-outline',
     title: 'Not a Dog Image',
+  },
+  SKIN_NOT_VISIBLE: {
+    color: '#E67E22',
+    icon: 'image-off-outline',
+    title: 'Affected Skin Not Visible',
   },
   NO_VISIBLE_LESIONS: {
     color: '#27AE60',
@@ -93,6 +102,39 @@ function parseClaude(value?: string): ClaudeAnalysisResponse | null {
     return parsed as ClaudeAnalysisResponse
   } catch {
     return null
+  }
+}
+
+/** Per-image report forwarded from the multi-image capture screen. */
+interface ImageReportParam {
+  uri?: string
+  /** Percent scores (0-100), index-aligned with SCREENING_CLASS_ORDER. */
+  scores?: number[]
+  /** Cosine similarity against the training mean vector (0-1). */
+  featureSimilarity?: number
+  /** Signed Claude review token bound to this image's hash. */
+  token?: string
+}
+
+function parseImageReports(value?: string): ImageReportParam[] {
+  if (!value) return []
+  try {
+    const parsed = JSON.parse(value)
+    return Array.isArray(parsed) ? (parsed as ImageReportParam[]) : []
+  } catch {
+    return []
+  }
+}
+
+function parseScoreList(value?: string): number[] {
+  if (!value) return []
+  try {
+    const parsed = JSON.parse(value)
+    return Array.isArray(parsed) && parsed.every((n) => typeof n === 'number')
+      ? (parsed as number[])
+      : []
+  } catch {
+    return []
   }
 }
 
@@ -160,6 +202,11 @@ export default function ResultScreen() {
     answeredCount?: string
     totalQuestions?: string
     alreadySaved?: string
+    imageReports?: string
+    aggregatedScores?: string
+    meanFeatureSimilarity?: string
+    validImageCount?: string
+    submittedImageCount?: string
   }>()
   const styles = useMemo(() => createStyles(colors), [colors])
 
@@ -194,6 +241,28 @@ export default function ResultScreen() {
     }
   }, [params.answers])
 
+  // Multi-image context: per-image reports, the consolidated score vector,
+  // and the session counts. Empty/absent values keep the single-photo path.
+  const imageReports = useMemo(() => parseImageReports(params.imageReports), [params.imageReports])
+  const aggregatedScores = useMemo(() => parseScoreList(params.aggregatedScores), [params.aggregatedScores])
+  const meanFeatureSimilarity = useMemo(() => {
+    if (!params.meanFeatureSimilarity) return null
+    const value = Number(params.meanFeatureSimilarity)
+    return Number.isFinite(value) ? value : null
+  }, [params.meanFeatureSimilarity])
+  const validImageCount = Number(params.validImageCount) || 0
+  const submittedImageCount = Number(params.submittedImageCount) || 0
+  const isMultiImage = imageReports.length > 1 || validImageCount > 1
+
+  /** Thumbnails shown in the report strip (cover first, capped at 5). */
+  const reportUris = useMemo(() => {
+    const fromReports = imageReports
+      .map((report) => report.uri)
+      .filter((uri): uri is string => typeof uri === 'string' && uri.length > 0)
+    if (fromReports.length > 0) return fromReports.slice(0, 5)
+    return params.imageUri ? [params.imageUri] : []
+  }, [imageReports, params.imageUri])
+
   const symptomRows = useMemo(() => {
     const rows: { question: string; answer: string }[] = []
     for (const question of KNOWLEDGE.questions) {
@@ -217,12 +286,20 @@ export default function ResultScreen() {
   const [savedId, setSavedId] = useState<string | null>(null)
 
   const claudeResponse = useMemo(() => parseClaude(params.claude), [params.claude])
-  // Backend had no review key: classifier output is preview-only and must
-  // never be savable. canBook already enforces this (no claude token), the
-  // banner makes the limitation visible.
-  const reviewNotConfigured = claudeResponse?.status === 'NOT_CONFIGURED'
+  // NOT_CONFIGURED is rejected while collecting photos, so no preview-only
+  // result can ever reach this screen; canBook also requires a claude token.
   const gateFindings = classifierSkipped ? claudeResponse?.result ?? null : null
   const gateMeta = gateFindings ? GATE_META[gateFindings.image_suitability] : null
+  // Every non-SUITABLE image shows the single universal precaution; the
+  // backend's specific status/reason stays internal.
+  const gatePrecaution = gateFindings
+    ? imageValidationPrecaution(gateFindings.image_suitability)
+    : null
+  const gateTitle =
+    gateFindings && gatePrecaution ? 'Photo Needs Attention' : gateMeta?.title ?? ''
+  const gateMessage = gatePrecaution
+    ? SCREENING_IMAGE_PRECAUTION_MESSAGE
+    : gateFindings?.screening_message ?? ''
   const sorted = useMemo(
     () => [...predictions].sort((a, b) => b.confidence - a.confidence),
     [predictions],
@@ -261,6 +338,23 @@ export default function ResultScreen() {
     // (`symptom_answers`) and can never influence prediction or confidence.
     if (!top) return
     setSaveError(false)
+    // Multi-image sessions carry the per-image reports and the consolidated
+    // aggregates; single-photo sessions keep the original payload shape.
+    const multiImageFields =
+      imageReports.length > 1
+        ? {
+            imageUris: imageReports
+              .map((report) => report.uri)
+              .filter((uri): uri is string => typeof uri === 'string' && uri.length > 0),
+            claudeTokens: imageReports.map((report) => report.token ?? ''),
+            imageScores: imageReports.map((report) =>
+              Array.isArray(report.scores) ? report.scores : [],
+            ),
+            aggregatedScores: aggregatedScores.length > 0 ? aggregatedScores : undefined,
+            imageCount: submittedImageCount || imageReports.length,
+            validImageCount: validImageCount || imageReports.length,
+          }
+        : {}
     createScreening.mutate(
       buildScreeningSavePayload(top, {
         petId: params.petId,
@@ -270,6 +364,7 @@ export default function ResultScreen() {
         claudeToken: claudeResponse?.token || undefined,
         device: Platform.OS,
         symptomAnswers: symptomRows.length > 0 ? symptomRows : undefined,
+        ...multiImageFields,
       }),
       {
         onSuccess: (created) => {
@@ -320,8 +415,14 @@ export default function ResultScreen() {
 
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
         <View style={styles.imageRow}>
-          {params.imageUri ? (
-            <Image source={{ uri: params.imageUri }} style={styles.thumbnail} />
+          {reportUris.length > 1 ? (
+            <View style={styles.thumbStrip}>
+              {reportUris.map((uri, index) => (
+                <Image key={`${index}-${uri}`} source={{ uri }} style={styles.thumbSmall} />
+              ))}
+            </View>
+          ) : reportUris.length === 1 ? (
+            <Image source={{ uri: reportUris[0] }} style={styles.thumbnail} />
           ) : (
             <View style={styles.thumbnailPlaceholder}>
               <MaterialCommunityIcons color={colors.primary} name="paw" size={24} />
@@ -329,21 +430,13 @@ export default function ResultScreen() {
           )}
           <View style={styles.imageInfo}>
             <Text style={styles.petName}>{params.petName || 'Your pet'}</Text>
-            <Text style={styles.timestamp}>Scan</Text>
-          </View>
-        </View>
-
-        {reviewNotConfigured && (
-          <View
-            accessibilityRole="alert"
-            style={[styles.infoCard, { backgroundColor: '#F39C1218', borderColor: '#F39C1240', borderWidth: 1 }]}
-          >
-            <MaterialCommunityIcons color="#F39C12" name="alert-circle-outline" size={16} />
-            <Text style={[styles.infoText, { color: colors.textSecondary }]}>
-              Backend image review not configured — this result is a preview and cannot be saved.
+            <Text style={styles.timestamp}>
+              {validImageCount > 0 || submittedImageCount > 0
+                ? `Photos analyzed: ${validImageCount} of ${submittedImageCount}`
+                : 'Scan'}
             </Text>
           </View>
-        )}
+        </View>
 
         {classifierSkipped && gateFindings && gateMeta && (
           <>
@@ -352,8 +445,8 @@ export default function ResultScreen() {
               <View style={[styles.stateIconCircle, { backgroundColor: gateMeta.color + '18' }]}>
                 <MaterialCommunityIcons color={gateMeta.color} name={gateMeta.icon} size={32} />
               </View>
-              <Text style={[styles.stateTitle, { color: gateMeta.color }]}>{gateMeta.title}</Text>
-              <Text style={styles.stateMessage}>{gateFindings.screening_message}</Text>
+              <Text style={[styles.stateTitle, { color: gateMeta.color }]}>{gateTitle}</Text>
+              <Text style={styles.stateMessage}>{gateMessage}</Text>
               <Text style={styles.gateNote}>
                 No on-device disease prediction was produced for this photo.
               </Text>
@@ -409,15 +502,21 @@ export default function ResultScreen() {
                 <Text style={[styles.confidenceText, { color: topMeta.color }]}>
                   {Math.round(top.confidence)}%
                 </Text>
-                <Text style={styles.confidenceLabel}>model confidence</Text>
+                <Text style={styles.confidenceLabel}>
+                  {isMultiImage ? 'average model confidence' : 'model confidence'}
+                </Text>
               </View>
               <Text style={styles.comparisonText}>
-                Raw output from the on-device model. It is not a diagnosis.
+                {isMultiImage
+                  ? `Average across ${validImageCount} analyzed photos. Raw output from the on-device model. It is not a diagnosis.`
+                  : 'Raw output from the on-device model. It is not a diagnosis.'}
               </Text>
             </View>
 
             <View style={styles.breakdownCard}>
-              <Text style={styles.breakdownTitle}>Top 3 Predictions</Text>
+              <Text style={styles.breakdownTitle}>
+                {isMultiImage ? 'Top 3 Average Model Scores' : 'Top 3 Predictions'}
+              </Text>
               {sorted.slice(0, 3).map((pred, i) => {
                 const meta = DISEASE_META[pred.disease] ?? { color: colors.primary }
                 return (
@@ -430,6 +529,12 @@ export default function ResultScreen() {
                   />
                 )
               })}
+              {meanFeatureSimilarity !== null && (
+                <Text style={styles.similarityText}>
+                  Average image similarity: {Math.round(meanFeatureSimilarity * 100)}%
+                  {' \u2014 '}higher values indicate more skin-like content.
+                </Text>
+              )}
             </View>
           </>
         )}
@@ -579,6 +684,8 @@ const createStyles = (colors: AppColors) => StyleSheet.create({
 
   imageRow: { alignItems: 'center', flexDirection: 'row', gap: 14, marginBottom: 20 },
   thumbnail: { borderRadius: 14, height: 56, width: 56 },
+  thumbStrip: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, maxWidth: 132 },
+  thumbSmall: { borderRadius: 8, height: 38, width: 38 },
   thumbnailPlaceholder: {
     alignItems: 'center',
     backgroundColor: colors.surfaceAlt,
@@ -625,6 +732,13 @@ const createStyles = (colors: AppColors) => StyleSheet.create({
     padding: 18,
   },
   breakdownTitle: { ...font.bold, color: colors.text, fontSize: 15, marginBottom: 16 },
+  similarityText: {
+    color: colors.textMuted,
+    fontSize: 11,
+    lineHeight: 16,
+    marginTop: 2,
+    textAlign: 'center',
+  },
   comparisonText: {
     color: colors.textMuted,
     fontSize: 12,

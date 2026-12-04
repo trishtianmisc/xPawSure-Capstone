@@ -16,6 +16,7 @@ export type ClaudeImageSuitability =
   | 'SUITABLE'
   | 'POOR_QUALITY'
   | 'NOT_DOG_SKIN'
+  | 'SKIN_NOT_VISIBLE'
   | 'NO_VISIBLE_LESIONS'
   | 'WOUND_OR_INJURY'
   | 'UNCERTAIN'
@@ -49,6 +50,11 @@ export interface ClaudeFindings {
   image_suitability: ClaudeImageSuitability
   screening_eligibility: ScreeningEligibility
   screening_message: string
+  dog_present: boolean
+  skin_area_visible: boolean
+  subject_scale: 'CLOSE_UP' | 'MID_RANGE' | 'FAR_AWAY'
+  lesion_visibility: 'NONE' | 'SUBTLE' | 'CLEAR'
+  abnormality_visible: boolean
   visible_features: string[]
   image_quality: ClaudeImageQuality
   condition_assessment: ClaudeConditionAssessment
@@ -170,4 +176,16 @@ export interface CreateScreeningPayload {
   claude_token?: string
   /** Display-ready supplementary rows; never affects AI fields. */
   symptom_answers?: { question: string; answer: string }[]
+  /** Multi-image session: analyzed photo URIs, cover first. */
+  image_uris?: string[]
+  /** Per-image Claude tokens aligned with `image_uris` ("" when no review). */
+  claude_tokens?: string[]
+  /** Per-image percent score vectors aligned with `image_uris`. */
+  image_scores?: number[][]
+  /** Consolidated mean scores in percent, index-aligned with class order. */
+  aggregated_scores?: number[]
+  /** Photos present in the session when the run started. */
+  image_count?: number
+  /** Photos actually analyzed for this consolidated result. */
+  valid_image_count?: number
 }

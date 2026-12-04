@@ -1,24 +1,20 @@
 import type { ClaudeAnalysisStatus } from './types'
 
-export type ReviewOutcome = 'run-gate' | 'preview-only' | 'abort'
+export type ReviewOutcome = 'run-gate' | 'abort'
 
 /**
  * Maps a backend photo-review response to the screening flow branch.
  *
  * - 'run-gate': review succeeded with findings — validate them, then decide
  *   whether the classifier may run (approved) or the flow stops (rejected).
- * - 'preview-only': review backend not configured — no gate exists, the
- *   classifier runs for preview only and saving stays disabled downstream.
- * - 'abort': any other failure (timeout, rate limit, malformed, provider
- *   error, OK without findings) — screening does not run.
+ * - 'abort': any other response, including NOT_CONFIGURED — no Claude gate
+ *   means no screening. The classifier must never run without the gate and
+ *   a photo can never become valid without a review.
  */
 export function classifyReviewOutcome(
   status: ClaudeAnalysisStatus,
   hasResult: boolean,
 ): ReviewOutcome {
-  if (status === 'NOT_CONFIGURED') {
-    return 'preview-only'
-  }
   if (status === 'OK' && hasResult) {
     return 'run-gate'
   }

@@ -30,7 +30,7 @@ provisional refinement algorithm that historically combined those probabilities
 with the 12-question veterinary-informed questionnaire answers. It is retained
 for reference and for the adaptive-ordering internals described above.
 
-The questionnaire is adaptively ordered by default. Early stopping is implemented but disabled by default. The image pipeline, TensorFlow.js model, single-photo flow, quality gates, skin-validity gates, rejection states, and Claude image-validation gate are unchanged.
+The questionnaire is adaptively ordered by default. Early stopping is implemented but disabled by default. The TensorFlow.js model, quality gates, skin-validity gates, rejection states, and Claude image-validation gate are unchanged; the photo flow now accepts a 1-5 photo session (minimum 3 valid photos to run, exactly 2 rejected) instead of a single photo, while the questionnaire/refinement behavior described in this document is unchanged.
 
 ## Why this is Bayesian-style rather than a fully calibrated Bayesian model
 

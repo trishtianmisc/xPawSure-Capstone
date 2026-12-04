@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import io
+import json
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -12,6 +13,7 @@ from rest_framework import status
 
 from ai_screenings.claude_service import (
     FINDINGS_TOOL,
+    SCREENING_MESSAGES,
     TOOL_NAME,
     MalformedClaudeResponse,
     USER_PROMPT,
@@ -51,6 +53,11 @@ def tool_input(**overrides):
     data = {
         'image_suitability': 'SUITABLE',
         'screening_eligibility': 'ELIGIBLE',
+        'dog_present': True,
+        'skin_area_visible': True,
+        'subject_scale': 'CLOSE_UP',
+        'lesion_visibility': 'CLEAR',
+        'abnormality_visible': True,
         'visible_features': ['Red patches', 'Thinning hair around the muzzle'],
         'image_quality': {
             'adequate': True,
@@ -213,11 +220,18 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
             ClaudeAnalysisStatus.PROVIDER_ERROR,
         )
 
-        mock_post.return_value = FakeResponse(401, {})
-        self.assertEqual(
-            ClaudeVisionService.analyze(self.image).status,
-            ClaudeAnalysisStatus.NOT_CONFIGURED,
-        )
+        # A key that exists but Anthropic rejects is a provider/credentials
+        # failure with an explicit message — never NOT_CONFIGURED.
+        for http_status in (401, 403):
+            with self.subTest(http_status=http_status):
+                mock_post.return_value = FakeResponse(http_status, {})
+                outcome = ClaudeVisionService.analyze(self.image)
+                self.assertEqual(outcome.status, ClaudeAnalysisStatus.PROVIDER_ERROR)
+                self.assertIn("rejected the server's API key", outcome.detail)
+                self.assertNotIn('not configured', outcome.detail.lower())
+                self.assertEqual(
+                    outcome.as_response()['detail'], outcome.detail,
+                )
 
         mock_post.return_value = FakeResponse(529, {})
         self.assertEqual(
@@ -280,8 +294,9 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
 
     def test_non_eligible_gate_statuses_are_normalized(self):
         cases = (
-            ('POOR_QUALITY', False, 'UNCLEAR', True, 'too blurred'),
+            ('POOR_QUALITY', False, 'UNCLEAR', True, 'too blurry or dark'),
             ('NOT_DOG_SKIN', True, 'UNCLEAR', True, 'No dog is visible'),
+            ('SKIN_NOT_VISIBLE', True, 'UNCLEAR', True, 'too far away'),
             ('NO_VISIBLE_LESIONS', True, 'UNCLEAR', True, 'No visible skin concerns'),
             ('WOUND_OR_INJURY', True, 'OTHER', False, 'wound or injury'),
             ('UNCERTAIN', True, 'UNCLEAR', True, 'A dog is visible, but its skin cannot be assessed'),
@@ -298,6 +313,9 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
                     },
                     comparison_label=label,
                     unclear=unclear,
+                    abnormality_visible=(
+                        False if suitability == 'NO_VISIBLE_LESIONS' else True
+                    ),
                 ))
                 self.assertEqual(normalized['image_suitability'], suitability)
                 self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
@@ -311,6 +329,247 @@ class ClaudeVisionServiceTests(OwnerScreeningBase):
                 for feature in normalized['visible_features']:
                     self.assertIsInstance(feature, str)
 
+    def test_suitable_without_dog_is_downgraded_to_not_dog_skin(self):
+        # Whatever Claude claims, a photo without a dog can never stay SUITABLE.
+        normalized = _normalize_result(tool_input(dog_present=False))
+        self.assertEqual(normalized['image_suitability'], 'NOT_DOG_SKIN')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertEqual(
+            normalized['condition_assessment']['closest_match'], 'UNCLEAR',
+        )
+        self.assertTrue(normalized['condition_assessment']['unclear'])
+        self.assertEqual(
+            normalized['condition_assessment']['other_possibilities'], [],
+        )
+        self.assertIn('No dog is visible', normalized['screening_message'])
+
+    def test_suitable_without_visible_skin_is_downgraded(self):
+        normalized = _normalize_result(tool_input(skin_area_visible=False))
+        self.assertEqual(normalized['image_suitability'], 'SKIN_NOT_VISIBLE')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertIn('too far away', normalized['screening_message'])
+
+    def test_suitable_without_visible_abnormality_is_downgraded(self):
+        # Normal-looking skin can never stay SUITABLE, even when Claude
+        # claimed SUITABLE and ELIGIBLE.
+        normalized = _normalize_result(tool_input(abnormality_visible=False))
+        self.assertEqual(normalized['image_suitability'], 'NO_VISIBLE_LESIONS')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertFalse(normalized['abnormality_visible'])
+        self.assertIn('No visible skin concerns', normalized['screening_message'])
+
+    def test_suitable_with_far_away_subject_is_downgraded(self):
+        normalized = _normalize_result(tool_input(subject_scale='FAR_AWAY'))
+        self.assertEqual(normalized['image_suitability'], 'SKIN_NOT_VISIBLE')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertEqual(normalized['subject_scale'], 'FAR_AWAY')
+        self.assertIn('too far away', normalized['screening_message'])
+
+    def test_no_visible_lesions_with_far_away_subject_is_downgraded(self):
+        normalized = _normalize_result(tool_input(
+            image_suitability='NO_VISIBLE_LESIONS',
+            screening_eligibility='NOT_ELIGIBLE',
+            abnormality_visible=False,
+            comparison_label='UNCLEAR',
+            unclear=True,
+            subject_scale='FAR_AWAY',
+        ))
+        self.assertEqual(normalized['image_suitability'], 'SKIN_NOT_VISIBLE')
+        self.assertEqual(normalized['screening_eligibility'], 'NOT_ELIGIBLE')
+        self.assertEqual(normalized['subject_scale'], 'FAR_AWAY')
+
+    def test_suitable_with_none_or_subtle_lesion_is_downgraded(self):
+        for visibility in ('NONE', 'SUBTLE'):
+            with self.subTest(visibility=visibility):
+                normalized = _normalize_result(
+                    tool_input(lesion_visibility=visibility),
+                )
+                self.assertEqual(
+                    normalized['image_suitability'], 'NO_VISIBLE_LESIONS',
+                )
+                self.assertEqual(
+                    normalized['screening_eligibility'], 'NOT_ELIGIBLE',
+                )
+                self.assertEqual(
+                    normalized['lesion_visibility'], visibility,
+                )
+
+    def test_missing_lesion_visibility_fails_closed(self):
+        data = tool_input()
+        del data['lesion_visibility']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_enum_lesion_visibility_fails_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(lesion_visibility='MAYBE'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(lesion_visibility=None))
+
+    def test_missing_subject_scale_fails_closed(self):
+        data = tool_input()
+        del data['subject_scale']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_enum_subject_scale_fails_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(subject_scale='TOO_CLOSE'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(subject_scale=None))
+
+    def test_missing_dog_fact_fails_closed(self):
+        data = tool_input()
+        del data['dog_present']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_missing_skin_visibility_fact_fails_closed(self):
+        data = tool_input()
+        del data['skin_area_visible']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_boolean_dog_facts_fail_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(dog_present='yes'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(skin_area_visible=None))
+
+    def test_missing_abnormality_fact_fails_closed(self):
+        data = tool_input()
+        del data['abnormality_visible']
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(data)
+
+    def test_non_boolean_abnormality_fact_fails_closed(self):
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(abnormality_visible='false'))
+        with self.assertRaises(MalformedClaudeResponse):
+            _normalize_result(tool_input(abnormality_visible=1))
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_facts_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['dog_present']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_abnormality_fact_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['abnormality_visible']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_subject_scale_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['subject_scale']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_analyze_with_missing_lesion_visibility_returns_malformed(self, mock_post):
+        data = tool_input()
+        del data['lesion_visibility']
+        mock_post.return_value = FakeAnthropicResponse(tool_data=data)
+        outcome_value = ClaudeVisionService.analyze(self.image)
+        self.assertEqual(outcome_value.status, ClaudeAnalysisStatus.MALFORMED_RESPONSE)
+        self.assertIsNone(outcome_value.result)
+
+    def test_screening_messages_match_the_spec_reasons(self):
+        self.assertEqual(
+            SCREENING_MESSAGES['SUITABLE'],
+            'Dog detected and affected skin area is sufficiently visible.',
+        )
+        self.assertEqual(
+            SCREENING_MESSAGES['NOT_DOG_SKIN'],
+            'No dog is visible in this photo. Please upload a photo that clearly '
+            'shows your dog.',
+        )
+        self.assertEqual(
+            SCREENING_MESSAGES['SKIN_NOT_VISIBLE'],
+            'The dog is too far away or the affected skin area is not clearly '
+            'visible. Move closer to capture the affected area.',
+        )
+        self.assertEqual(
+            SCREENING_MESSAGES['POOR_QUALITY'],
+            'The image is too blurry or dark. Please take another photo with '
+            'better lighting and focus.',
+        )
+
+    def test_findings_tool_requires_dog_and_skin_facts(self):
+        required = FINDINGS_TOOL['input_schema']['required']
+        self.assertIn('dog_present', required)
+        self.assertIn('skin_area_visible', required)
+        self.assertIn('subject_scale', required)
+        self.assertIn('lesion_visibility', required)
+        self.assertIn('abnormality_visible', required)
+        properties = FINDINGS_TOOL['input_schema']['properties']
+        self.assertEqual(properties['dog_present']['type'], 'boolean')
+        self.assertEqual(properties['skin_area_visible']['type'], 'boolean')
+        self.assertEqual(properties['abnormality_visible']['type'], 'boolean')
+        self.assertEqual(properties['subject_scale']['type'], 'string')
+        self.assertEqual(
+            properties['subject_scale']['enum'],
+            ['CLOSE_UP', 'MID_RANGE', 'FAR_AWAY'],
+        )
+        self.assertEqual(properties['lesion_visibility']['type'], 'string')
+        self.assertEqual(
+            properties['lesion_visibility']['enum'],
+            ['NONE', 'SUBTLE', 'CLEAR'],
+        )
+        self.assertIn(
+            'SKIN_NOT_VISIBLE', properties['image_suitability']['enum'],
+        )
+
+    @override_settings(ANTHROPIC_API_KEY='test-key')
+    @patch('ai_screenings.claude_service.requests.post')
+    def test_prompt_enforces_ordered_dog_skin_framing_quality_gates(self, mock_post):
+        mock_post.return_value = FakeAnthropicResponse()
+        ClaudeVisionService.analyze(self.image)
+        payload = mock_post.call_args.kwargs['json']
+        prompt_text = (
+            payload['system'] + ' '
+            + payload['messages'][0]['content'][1]['text']
+        )
+        for phrase in (
+            'rooms, floors, furniture',
+            'too far away',
+            'lighting, focus',
+            'dog_present',
+            'skin_area_visible',
+            'subject_scale',
+            'lesion_visibility',
+            'FAR_AWAY',
+            'NONE',
+            'SUBTLE',
+            'CLEAR',
+            'pinpoint red or brown dot',
+            'nipple or areola',
+            'yellowish or greenish fur staining',
+            'diffuse pink',
+            'obvious at a glance',
+            'whole uploaded frame',
+            'abnormality_visible',
+            'healthy-looking',
+            'NO_VISIBLE_LESIONS',
+            'NOT_DOG_SKIN',
+            'SKIN_NOT_VISIBLE',
+            'POOR_QUALITY',
+        ):
+            self.assertIn(phrase, prompt_text)
     def test_no_visible_lesions_requires_adequate_skin_visibility(self):
         with self.assertRaisesRegex(
             MalformedClaudeResponse,
@@ -357,6 +616,9 @@ class ClaudeTokenTests(OwnerScreeningBase):
         self.assertEqual(
             payload['result']['condition_assessment']['closest_match'], 'MANGE',
         )
+        self.assertTrue(payload['result']['abnormality_visible'])
+        self.assertEqual(payload['result']['subject_scale'], 'CLOSE_UP')
+        self.assertEqual(payload['result']['lesion_visibility'], 'CLEAR')
         self.assertIsNotNone(payload['analyzed_at'].tzinfo)
 
     def test_wrong_user_or_image_is_rejected(self):
@@ -538,6 +800,9 @@ class OwnerVisionAnalysisEndpointTests(OwnerScreeningBase):
         self.assertEqual(response.data['status'], ClaudeAnalysisStatus.OK)
         self.assertEqual(response.data['result']['image_suitability'], 'SUITABLE')
         self.assertEqual(response.data['result']['screening_eligibility'], 'ELIGIBLE')
+        self.assertTrue(response.data['result']['abnormality_visible'])
+        self.assertEqual(response.data['result']['subject_scale'], 'CLOSE_UP')
+        self.assertEqual(response.data['result']['lesion_visibility'], 'CLEAR')
         self.assertIn('screening_message', response.data['result'])
         self.assertEqual(
             response.data['result']['condition_assessment']['closest_match'],
@@ -567,7 +832,7 @@ class OwnerVisionAnalysisEndpointTests(OwnerScreeningBase):
         self.assertEqual(
             response.data['result']['screening_eligibility'], 'NOT_ELIGIBLE',
         )
-        self.assertIn('too blurred', response.data['result']['screening_message'])
+        self.assertIn('too blurry or dark', response.data['result']['screening_message'])
         self.assertTrue(response.data['token'])
 
     @patch('ai_screenings.views_owner.ClaudeVisionService.analyze')
@@ -687,15 +952,10 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             **self._auth(OWNER_EMAIL),
         )
 
-    @override_settings(
-        SUPABASE_URL='https://test.supabase.co',
-        SUPABASE_SERVICE_ROLE_KEY='test-service-key',
-    )
-    @patch('ai_screenings.image_service.SupabaseStorageService.upload')
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
     def test_create_with_image_and_claude_token_persists_both_outputs(self, mock_upload):
         mock_upload.return_value = (
-            'https://test.supabase.co/storage/v1/object/public/'
-            'screening-images/screenings/abc.jpg'
+            '/media/screening-images/screenings/abc.jpg'
         )
         image_content = image_bytes()
         image = upload_from_bytes(image_content)
@@ -741,11 +1001,9 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             'screening-images',
         )
 
-    @override_settings(SUPABASE_URL='', SUPABASE_SERVICE_ROLE_KEY='')
-    @patch('ai_screenings.image_service.default_storage')
-    def test_local_storage_fallback_with_validated_image(self, mock_storage):
-        mock_storage.save.return_value = 'screenings/local.jpg'
-        mock_storage.url.return_value = '/media/screenings/local.jpg'
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
+    def test_local_storage_fallback_with_validated_image(self, mock_upload):
+        mock_upload.return_value = '/media/screening-images/screenings/local.jpg'
 
         response = self._create()
 
@@ -756,7 +1014,7 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             CrossAnalysisStatus.COMPATIBLE,
         )
         self.assertTrue(response.data['image']['url'].startswith('http://testserver/media/'))
-        mock_storage.save.assert_called_once()
+        mock_upload.assert_called_once()
 
     def test_failed_claude_validation_cannot_be_saved(self):
         image_content = image_bytes()
@@ -806,6 +1064,7 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
         cases = (
             ('POOR_QUALITY', False, 'UNCLEAR', True),
             ('NOT_DOG_SKIN', True, 'UNCLEAR', True),
+            ('SKIN_NOT_VISIBLE', True, 'UNCLEAR', True),
             ('NO_VISIBLE_LESIONS', True, 'UNCLEAR', True),
             ('WOUND_OR_INJURY', True, 'OTHER', False),
             ('UNCERTAIN', True, 'UNCLEAR', True),
@@ -823,6 +1082,9 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
                     },
                     comparison_label=label,
                     unclear=unclear,
+                    abnormality_visible=(
+                        False if suitability == 'NO_VISIBLE_LESIONS' else True
+                    ),
                 ))
                 token = self._token_for(
                     image_content,
@@ -845,6 +1107,94 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
                 self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertIn('not approved', response.data['detail'])
 
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_suitable_token_without_visible_abnormality_cannot_be_saved(self):
+        image_content = image_bytes()
+        base = _normalize_result(tool_input())
+
+        false_result = dict(base)
+        false_result['abnormality_visible'] = False
+        missing_result = dict(base)
+        del missing_result['abnormality_visible']
+
+        for label, result in (('false', false_result), ('missing', missing_result)):
+            with self.subTest(fact=label):
+                token = self._token_for(
+                    image_content,
+                    outcome_value=outcome(result=result),
+                )
+                response = self.client.post(
+                    '/api/owner/screenings/',
+                    data={
+                        'pet_id': str(self.pet.pet_id),
+                        'source': 'DEVICE',
+                        'prediction': 'MANGE',
+                        'confidence': '85.0',
+                        'model_version': 'test-1.0.0',
+                        'claude_token': token,
+                        'image': upload_from_bytes(image_content),
+                    },
+                    format='multipart',
+                    **self._auth(OWNER_EMAIL),
+                )
+                self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn('not approved', response.data['detail'])
+
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_suitable_token_with_far_away_subject_cannot_be_saved(self):
+        image_content = image_bytes()
+        base = _normalize_result(tool_input())
+        far_result = dict(base)
+        far_result['subject_scale'] = 'FAR_AWAY'
+        token = self._token_for(
+            image_content,
+            outcome_value=outcome(result=far_result),
+        )
+        response = self.client.post(
+            '/api/owner/screenings/',
+            data={
+                'pet_id': str(self.pet.pet_id),
+                'source': 'DEVICE',
+                'prediction': 'MANGE',
+                'confidence': '85.0',
+                'model_version': 'test-1.0.0',
+                'claude_token': token,
+                'image': upload_from_bytes(image_content),
+            },
+            format='multipart',
+            **self._auth(OWNER_EMAIL),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('not approved', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_suitable_token_with_subtle_lesion_cannot_be_saved(self):
+        image_content = image_bytes()
+        base = _normalize_result(tool_input())
+        subtle_result = dict(base)
+        subtle_result['lesion_visibility'] = 'SUBTLE'
+        token = self._token_for(
+            image_content,
+            outcome_value=outcome(result=subtle_result),
+        )
+        response = self.client.post(
+            '/api/owner/screenings/',
+            data={
+                'pet_id': str(self.pet.pet_id),
+                'source': 'DEVICE',
+                'prediction': 'MANGE',
+                'confidence': '85.0',
+                'model_version': 'test-1.0.0',
+                'claude_token': token,
+                'image': upload_from_bytes(image_content),
+            },
+            format='multipart',
+            **self._auth(OWNER_EMAIL),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('not approved', response.data['detail'])
         self.assertEqual(AiScreening.objects.count(), 0)
 
     def test_token_without_image_is_rejected(self):
@@ -961,13 +1311,9 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
             CrossAnalysisStatus.INSUFFICIENT_EVIDENCE,
         )
 
-    @override_settings(
-        SUPABASE_URL='https://test.supabase.co',
-        SUPABASE_SERVICE_ROLE_KEY='test-service-key',
-    )
-    @patch('ai_screenings.image_service.SupabaseStorageService.upload')
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
     def test_list_exposes_both_outputs_and_image_reference(self, mock_upload):
-        mock_upload.return_value = 'https://test.supabase.co/image.jpg'
+        mock_upload.return_value = '/media/screening-images/screenings/abc.jpg'
         self._create()
 
         response = self.client.get('/api/owner/screenings/', **self._auth(OWNER_EMAIL))
@@ -975,4 +1321,190 @@ class CreateScreeningWithImageTests(OwnerScreeningBase):
         row = response.data['results'][0]
         self.assertEqual(row['claude']['status'], ClaudeAnalysisStatus.OK)
         self.assertEqual(row['cross_analysis']['status'], CrossAnalysisStatus.COMPATIBLE)
-        self.assertTrue(row['image']['url'].startswith('https://test.supabase.co/'))
+        self.assertIn('/media/screening-images/screenings/abc.jpg', row['image']['url'])
+
+
+class MultiImageScreeningTests(OwnerScreeningBase):
+    """The consolidated multi-image create flow (3-5 photos per session)."""
+
+    SCORES_A = [50.0, 26.0, 15.0, 5.0, 4.0]
+    SCORES_B = [40.0, 30.0, 20.0, 5.0, 5.0]
+    SCORES_C = [60.0, 20.0, 10.0, 5.0, 5.0]
+    # Server-recomputed mean of A/B/C (denominator = the actual photo count).
+    MEAN = [50.0, 25.33, 15.0, 5.0, 4.67]
+
+    def _contents(self, count=3):
+        palette = [(180, 80, 80), (80, 180, 80), (80, 80, 180), (160, 160, 60), (60, 60, 160), (120, 120, 120)]
+        return [image_bytes(color=palette[index % len(palette)]) for index in range(count)]
+
+    def _tokens_for(self, contents, outcomes=None):
+        tokens = []
+        for index, content in enumerate(contents):
+            outcome_value = outcomes[index] if outcomes else None
+            tokens.append(issue_claude_token(
+                user_id=self.owner_user.usr_id,
+                image_sha256=hashlib.sha256(content).hexdigest(),
+                outcome=outcome_value or outcome(),
+            ))
+        return tokens
+
+    def _multi_data(self, contents, tokens, scores=None, aggregated=None,
+                    image_count=5, valid_count=3, **overrides):
+        data = {
+            'pet_id': str(self.pet.pet_id),
+            'source': 'DEVICE',
+            'prediction': 'MANGE',
+            'confidence': '85.0',
+            'model_version': 'test-1.0.0',
+            'claude_tokens': json.dumps(tokens),
+            'image_scores': json.dumps(
+                scores if scores is not None
+                else [self.SCORES_A, self.SCORES_B, self.SCORES_C][:len(contents)]
+            ),
+            'aggregated_scores': json.dumps(
+                aggregated if aggregated is not None else self.MEAN
+            ),
+            'image_count': str(image_count),
+            'valid_image_count': str(valid_count),
+            'image': [
+                upload_from_bytes(content, name=f'skin{index}.jpg')
+                for index, content in enumerate(contents)
+            ],
+        }
+        data.update(overrides)
+        return data
+
+    def _post(self, data):
+        return self.client.post(
+            '/api/owner/screenings/',
+            data=data,
+            format='multipart',
+            **self._auth(OWNER_EMAIL),
+        )
+
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
+    def test_three_photos_persist_all_images_and_aggregates(self, mock_upload):
+        mock_upload.return_value = '/media/screening-images/screenings/multi.jpg'
+        contents = self._contents()
+
+        response = self._post(self._multi_data(contents, self._tokens_for(contents)))
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(len(response.data['images']), 3)
+        self.assertEqual(response.data['images'][0]['scores'], self.SCORES_A)
+        self.assertEqual(response.data['aggregated_scores'], self.MEAN)
+        self.assertEqual(response.data['image_count'], 5)
+        self.assertEqual(response.data['valid_image_count'], 3)
+        self.assertEqual(response.data['claude']['status'], ClaudeAnalysisStatus.OK)
+        self.assertEqual(
+            response.data['image']['sha256'],
+            hashlib.sha256(contents[0]).hexdigest(),
+        )
+        self.assertEqual(mock_upload.call_count, 3)
+
+        screening = AiScreening.objects.get(ais_id=response.data['ais_id'])
+        stored = list(screening.images.all())
+        self.assertEqual(len(stored), 3)
+        self.assertEqual([img.asi_order for img in stored], [0, 1, 2])
+        self.assertEqual(
+            [img.asi_scores for img in stored],
+            [self.SCORES_A, self.SCORES_B, self.SCORES_C],
+        )
+        self.assertIsNotNone(stored[0].asi_claude_result)
+        self.assertEqual(screening.ais_aggregated_scores, self.MEAN)
+        self.assertEqual(screening.ais_image_count, 5)
+        self.assertEqual(screening.ais_valid_image_count, 3)
+        # Screening-level Claude fields describe the cover photo only.
+        self.assertEqual(screening.ais_claude_result, stored[0].asi_claude_result)
+
+    @patch('ai_screenings.image_service.MediaStorageService.upload')
+    def test_list_exposes_every_photo_of_the_session(self, mock_upload):
+        mock_upload.return_value = '/media/screening-images/screenings/multi.jpg'
+        contents = self._contents()
+        self._post(self._multi_data(contents, self._tokens_for(contents)))
+
+        response = self.client.get('/api/owner/screenings/', **self._auth(OWNER_EMAIL))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        row = response.data['results'][0]
+        self.assertEqual(len(row['images']), 3)
+        self.assertEqual(row['images'][1]['scores'], self.SCORES_B)
+        self.assertEqual(row['aggregated_scores'], self.MEAN)
+
+    def test_two_photos_are_rejected(self):
+        contents = self._contents(count=2)
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_count=2, valid_count=2),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_six_photos_are_rejected(self):
+        contents = self._contents(count=6)
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_count=5, valid_count=5),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_short_token_list_is_rejected(self):
+        contents = self._contents()
+        tokens = self._tokens_for(contents)[:2]
+        response = self._post(self._multi_data(contents, tokens))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('every uploaded photo', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_token_for_another_photo_is_rejected(self):
+        contents = self._contents()
+        tokens = self._tokens_for(contents)
+        tokens[1] = tokens[0]
+        response = self._post(self._multi_data(contents, tokens))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('does not match this image', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_missing_image_scores_is_rejected(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_scores='null'),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_aggregated_scores_mismatch_is_rejected(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), aggregated=[10.0, 10.0, 10.0, 10.0, 10.0]),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('aggregated_scores', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_valid_image_count_must_match_uploads(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), valid_count=2),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('valid_image_count', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_image_count_below_upload_count_is_rejected(self):
+        contents = self._contents()
+        response = self._post(
+            self._multi_data(contents, self._tokens_for(contents), image_count=2),
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(AiScreening.objects.count(), 0)
+
+    def test_one_unapproved_photo_blocks_the_session(self):
+        contents = self._contents()
+        outcomes = [
+            None,
+            outcome(status=ClaudeAnalysisStatus.TIMEOUT, result=None),
+            None,
+        ]
+        response = self._post(self._multi_data(contents, self._tokens_for(contents, outcomes)))
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('not approved', response.data['detail'])
+        self.assertEqual(AiScreening.objects.count(), 0)
